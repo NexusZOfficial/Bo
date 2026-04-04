@@ -1,0 +1,606 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MC Chat Relay</title>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=VT323&family=Share+Tech+Mono&display=swap');
+
+:root {
+  --bg:        #0a0a0a;
+  --panel:     #111111;
+  --border:    #2a2a2a;
+  --green:     #00ff41;
+  --green-dim: #00a82a;
+  --red:       #ff3b3b;
+  --yellow:    #ffd600;
+  --cyan:      #00e5ff;
+  --purple:    #c084fc;
+  --text:      #c8ffcb;
+  --muted:     #445544;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: 'Share Tech Mono', monospace;
+  min-height: 100vh;
+  overflow-x: hidden;
+}
+
+/* CRT scanlines */
+body::before {
+  content: '';
+  position: fixed; inset: 0;
+  background: repeating-linear-gradient(0deg, transparent, transparent 2px,
+    rgba(0,255,65,.014) 2px, rgba(0,255,65,.014) 4px);
+  pointer-events: none;
+  z-index: 9999;
+}
+
+/* ── Header ───────────────────────────────────────────────────────────────── */
+header {
+  border-bottom: 1px solid var(--green-dim);
+  padding: 14px 24px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: #0d0d0d;
+  flex-wrap: wrap;
+}
+
+.logo { font-family: 'VT323', monospace; font-size: 1.9rem; color: var(--green); letter-spacing: 2px; text-shadow: 0 0 12px var(--green); }
+.logo span { color: var(--cyan); }
+
+.badges { margin-left: auto; display: flex; gap: 8px; }
+
+.badge {
+  font-size: .7rem;
+  padding: 4px 12px;
+  border-radius: 2px;
+  border: 1px solid var(--muted);
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 2px;
+  transition: all .3s;
+  white-space: nowrap;
+}
+.badge.connected { border-color: var(--green);  color: var(--green);  box-shadow: 0 0 8px var(--green); animation: pulse 2s infinite; }
+.badge.connecting{ border-color: var(--yellow); color: var(--yellow); }
+.badge.online    { border-color: var(--purple); color: var(--purple); box-shadow: 0 0 8px var(--purple); }
+
+@keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.55} }
+
+/* ── Layout ───────────────────────────────────────────────────────────────── */
+.grid {
+  display: grid;
+  grid-template-columns: 320px 1fr;
+  height: calc(100vh - 57px);
+}
+
+.sidebar {
+  border-right: 1px solid var(--border);
+  padding: 18px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+}
+.sidebar::-webkit-scrollbar { width: 4px; }
+.sidebar::-webkit-scrollbar-thumb { background: var(--border); }
+
+/* ── Panels ───────────────────────────────────────────────────────────────── */
+.panel { background: var(--panel); border: 1px solid var(--border); padding: 14px; }
+
+.panel-title {
+  font-family: 'VT323', monospace;
+  font-size: 1.05rem;
+  letter-spacing: 1px;
+  margin-bottom: 10px;
+  padding-bottom: 7px;
+  border-bottom: 1px solid var(--border);
+  color: var(--cyan);
+}
+.panel-title.purple { color: var(--purple); }
+.panel-title.yellow { color: var(--yellow); }
+
+label {
+  display: block;
+  font-size: .68rem;
+  color: var(--muted);
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  margin: 8px 0 4px;
+}
+label:first-of-type { margin-top: 0; }
+
+input, select {
+  width: 100%;
+  background: #0a0a0a;
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-family: 'Share Tech Mono', monospace;
+  font-size: .83rem;
+  padding: 7px 9px;
+  outline: none;
+  transition: border-color .2s;
+}
+input:focus, select:focus { border-color: var(--green-dim); }
+select option { background: #111; }
+
+.hint { font-size: .68rem; color: var(--muted); margin-top: 5px; line-height: 1.5; }
+
+/* ── Toggle switch ────────────────────────────────────────────────────────── */
+.toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 10px;
+}
+.toggle-label { font-size: .72rem; color: var(--text); }
+
+.toggle {
+  position: relative;
+  width: 38px; height: 20px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.toggle input { opacity: 0; width: 0; height: 0; }
+.slider {
+  position: absolute; inset: 0;
+  background: #222;
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  transition: background .25s;
+}
+.slider::before {
+  content: '';
+  position: absolute;
+  width: 14px; height: 14px;
+  left: 2px; top: 2px;
+  background: var(--muted);
+  border-radius: 50%;
+  transition: transform .25s, background .25s;
+}
+.toggle input:checked + .slider { background: #0a2a10; border-color: var(--green-dim); }
+.toggle input:checked + .slider::before { transform: translateX(18px); background: var(--green); }
+
+/* ── Buttons ──────────────────────────────────────────────────────────────── */
+.btn {
+  width: 100%; padding: 9px;
+  font-family: 'VT323', monospace;
+  font-size: 1.05rem;
+  letter-spacing: 1px;
+  cursor: pointer;
+  border: none;
+  margin-top: 10px;
+  transition: all .15s;
+}
+.btn-connect    { background: var(--green);  color: #000; }
+.btn-connect:hover { background: #00cc35; box-shadow: 0 0 12px var(--green); }
+.btn-disconnect { background: transparent; color: var(--red);    border: 1px solid var(--red);    margin-top: 5px; }
+.btn-disconnect:hover { background: var(--red); color: #000; }
+.btn-save       { background: transparent; color: var(--cyan);   border: 1px solid var(--cyan);   }
+.btn-save:hover { background: var(--cyan); color: #000; }
+.btn-purple     { background: transparent; color: var(--purple); border: 1px solid var(--purple); margin-top: 8px; font-family:'VT323',monospace; font-size:1.05rem; letter-spacing:1px; width:100%; padding:9px; cursor:pointer; transition:all .15s; }
+.btn-purple:hover { background: var(--purple); color: #000; }
+.btn-red-sm     { background: transparent; color: var(--red); border: 1px solid var(--red); margin-top: 5px; font-family:'VT323',monospace; font-size:1.05rem; letter-spacing:1px; width:100%; padding:9px; cursor:pointer; transition:all .15s; }
+.btn-red-sm:hover { background: var(--red); color: #000; }
+
+/* ── Inline input rows ────────────────────────────────────────────────────── */
+.input-row { display: flex; gap: 6px; margin-top: 7px; }
+.input-row input { flex: 1; margin: 0; }
+.btn-add { background: transparent; border: 1px solid var(--green-dim); color: var(--green); font-family:'VT323',monospace; font-size:.95rem; padding:5px 12px; cursor:pointer; white-space:nowrap; transition:all .15s; }
+.btn-add:hover { background: var(--green); color: #000; }
+
+/* ── Tag list (blocked phrases) ───────────────────────────────────────────── */
+.tag-list { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; min-height: 20px; }
+.tag { background: #1a0a0a; border: 1px solid #552222; color: #ff8080; font-size: .7rem; padding: 2px 7px; display: flex; align-items: center; gap: 5px; }
+.tag-x { cursor: pointer; color: var(--red); line-height: 1; }
+.tag-x:hover { color: #fff; }
+
+/* ── Alias table ──────────────────────────────────────────────────────────── */
+.alias-list { margin-top: 8px; display: flex; flex-direction: column; gap: 5px; max-height: 160px; overflow-y: auto; }
+.alias-row { display: flex; align-items: center; gap: 6px; font-size: .75rem; padding: 4px 6px; background: #0d0d0d; border: 1px solid var(--border); }
+.alias-from { color: var(--yellow); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.alias-arrow{ color: var(--muted); flex-shrink: 0; }
+.alias-to   { color: var(--green); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.alias-del  { cursor: pointer; color: var(--red); flex-shrink: 0; font-size: .8rem; }
+.alias-del:hover { color: #fff; }
+
+/* ── Main / log area ──────────────────────────────────────────────────────── */
+.main { display: flex; flex-direction: column; overflow: hidden; }
+
+.log-area {
+  flex: 1; overflow-y: auto;
+  padding: 14px 18px;
+  display: flex; flex-direction: column; gap: 2px;
+  font-size: .8rem;
+}
+.log-area::-webkit-scrollbar { width: 4px; }
+.log-area::-webkit-scrollbar-thumb { background: var(--border); }
+
+.log-entry { display: flex; gap: 8px; padding: 2px 0; border-bottom: 1px solid #141414; }
+.log-time  { color: var(--muted); flex-shrink: 0; font-size: .7rem; padding-top: 1px; }
+.log-msg   { color: var(--text); word-break: break-all; }
+.log-entry.error   .log-msg { color: var(--red); }
+.log-entry.success .log-msg { color: var(--green); }
+.log-entry.warn    .log-msg { color: var(--yellow); }
+
+.empty-log { color: var(--muted); font-size: .78rem; text-align: center; margin-top: 40px; }
+
+/* ── Chat bar ─────────────────────────────────────────────────────────────── */
+.chat-bar {
+  border-top: 1px solid var(--border);
+  padding: 12px 18px;
+  display: flex; gap: 8px; align-items: center;
+  background: var(--panel);
+}
+.chat-prefix { font-family:'VT323',monospace; font-size:1.05rem; color:var(--green); white-space:nowrap; }
+#chat-input { flex:1; background:transparent; border:none; border-bottom:1px solid var(--border); padding:5px 3px; font-size:.88rem; font-family:'Share Tech Mono',monospace; color:var(--text); outline:none; }
+#chat-input:focus { border-bottom-color: var(--green); }
+.btn-send { background:transparent; border:1px solid var(--green-dim); color:var(--green); font-family:'VT323',monospace; font-size:.95rem; padding:5px 16px; cursor:pointer; letter-spacing:1px; transition:all .15s; white-space:nowrap; }
+.btn-send:hover { background:var(--green); color:#000; }
+
+/* ── Toast ────────────────────────────────────────────────────────────────── */
+.toast {
+  position: fixed; bottom: 20px; right: 20px;
+  background: var(--panel); border: 1px solid var(--green);
+  color: var(--green); padding: 9px 16px;
+  font-size: .78rem; z-index: 9998;
+  opacity: 0; transform: translateY(8px); transition: all .3s; pointer-events: none;
+}
+.toast.show  { opacity:1; transform:translateY(0); }
+.toast.error { border-color:var(--red); color:var(--red); }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="logo">MC<span>RELAY</span></div>
+  <div style="font-size:.7rem;color:var(--muted)">Chat → Webhook Bridge</div>
+  <div class="badges">
+    <div class="badge" id="dc-badge">DC: OFFLINE</div>
+    <div class="badge" id="mc-badge">MC: OFFLINE</div>
+  </div>
+</header>
+
+<div class="grid">
+  <!-- ════════════════ SIDEBAR ════════════════ -->
+  <aside class="sidebar">
+
+    <!-- MC Server Config -->
+    <div class="panel">
+      <div class="panel-title">⚙ SERVER CONFIG</div>
+      <label>Server IP</label>
+      <input id="host" type="text" placeholder="play.example.net" />
+      <label>Port</label>
+      <input id="port" type="number" value="25565" />
+      <label>Bot Username</label>
+      <input id="username" type="text" placeholder="ChatRelay" />
+      <label>MC Version</label>
+      <select id="version">
+        <option value="1.20.1">1.20.1</option>
+        <option value="1.19.4">1.19.4</option>
+        <option value="1.19.2">1.19.2</option>
+        <option value="1.18.2">1.18.2</option>
+        <option value="1.17.1">1.17.1</option>
+        <option value="1.16.5">1.16.5</option>
+        <option value="1.12.2">1.12.2</option>
+        <option value="1.8.9">1.8.9</option>
+      </select>
+
+      <div class="toggle-row" style="margin-top:12px">
+        <span class="toggle-label">Auto-Join / Auto-Reconnect</span>
+        <label class="toggle">
+          <input type="checkbox" id="autojoin-toggle" onchange="toggleAutoJoin(this.checked)" />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="hint">When on: bot joins as soon as server is online; re-joins 10 s after any disconnect.</div>
+    </div>
+
+    <!-- Webhook -->
+    <div class="panel">
+      <div class="panel-title">🔗 WEBHOOK</div>
+      <label>Discord Webhook URL</label>
+      <input id="webhookUrl" type="text" placeholder="https://discord.com/api/webhooks/..." />
+    </div>
+
+    <!-- Discord Bot -->
+    <div class="panel">
+      <div class="panel-title purple">🤖 DISCORD BOT</div>
+      <label>Bot Token</label>
+      <input id="dc-token" type="password" placeholder="Discord bot token" />
+      <label>Channel ID (relay channel)</label>
+      <input id="dc-channel" type="text" placeholder="123456789012345678" />
+      <label>Required Role ID <span style="color:var(--muted)">(leave empty = everyone)</span></label>
+      <input id="dc-role" type="text" placeholder="Role ID (optional)" />
+      <div class="hint">
+        Commands any allowed user can run in the channel:<br>
+        &nbsp;<b>/say &lt;text&gt;</b> or <b>t!&lt;text&gt;</b> — send to MC<br>
+        &nbsp;<b>!status</b> — server status<br>
+        &nbsp;<b>!players</b> — online player list<br>
+        Leading / \ . in chat text are stripped automatically.
+      </div>
+      <button class="btn-purple" onclick="dcStart()">▶ START DISCORD BOT</button>
+      <button class="btn-red-sm" onclick="dcStop()">■ STOP DISCORD BOT</button>
+    </div>
+
+    <!-- Name Aliases -->
+    <div class="panel">
+      <div class="panel-title yellow">👤 NAME ALIASES</div>
+
+      <div class="toggle-row">
+        <span class="toggle-label">Use Display Name as key</span>
+        <label class="toggle">
+          <input type="checkbox" id="displayname-toggle" onchange="saveNameSettings()" />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="hint" id="name-key-hint">Currently matching by: <b>username</b></div>
+
+      <div class="input-row" style="margin-top:10px">
+        <input id="alias-from" type="text" placeholder="Discord username / display name" style="flex:1.2" />
+        <input id="alias-to"   type="text" placeholder="MC name to show" style="flex:1" />
+        <button class="btn-add" onclick="addAlias()">ADD</button>
+      </div>
+      <div class="alias-list" id="alias-list"></div>
+      <button class="btn btn-save" style="margin-top:8px" onclick="saveNameSettings()">💾 SAVE ALIASES</button>
+    </div>
+
+    <!-- Blocked Phrases -->
+    <div class="panel">
+      <div class="panel-title">🚫 BLOCKED PHRASES</div>
+      <div class="hint">Messages containing these won't be relayed to the webhook.</div>
+      <div class="input-row">
+        <input id="blocked-input" type="text" placeholder="e.g. You have mail" />
+        <button class="btn-add" onclick="addPhrase()">ADD</button>
+      </div>
+      <div class="tag-list" id="tag-list"></div>
+      <button class="btn btn-save" onclick="saveBlocked()">💾 SAVE FILTERS</button>
+    </div>
+
+    <button class="btn btn-connect"    onclick="connect()">▶ CONNECT MC BOT</button>
+    <button class="btn btn-disconnect" onclick="disconnect()">■ DISCONNECT MC BOT</button>
+
+  </aside>
+
+  <!-- ════════════════ MAIN ════════════════ -->
+  <div class="main">
+    <div class="log-area" id="log-area">
+      <div class="empty-log" id="empty-hint">// Logs will appear here once connected</div>
+    </div>
+    <div class="chat-bar">
+      <span class="chat-prefix">&gt;</span>
+      <input id="chat-input" type="text" placeholder="Type a message or /command directly to MC…" />
+      <button class="btn-send" onclick="sendChat()">SEND</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+// ── State ─────────────────────────────────────────────────────────────────────
+let lastLogCount   = 0;
+let blockedPhrases = JSON.parse(localStorage.getItem('blockedPhrases') || '[]');
+let nameAliases    = JSON.parse(localStorage.getItem('nameAliases')    || '{}');
+
+// ── Utils ─────────────────────────────────────────────────────────────────────
+function esc(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+function fmtTime(iso) { return new Date(iso).toTimeString().slice(0,8); }
+
+function showToast(msg, isError = false) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.className = 'toast show' + (isError ? ' error' : '');
+  clearTimeout(t._tid);
+  t._tid = setTimeout(() => t.className = 'toast', 2400);
+}
+
+async function api(path, body) {
+  const opts = body !== undefined
+    ? { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) }
+    : {};
+  const res = await fetch(path, opts);
+  return res.json();
+}
+
+// ── Blocked phrases ───────────────────────────────────────────────────────────
+function renderTags() {
+  const list = document.getElementById('tag-list');
+  list.innerHTML = blockedPhrases.map((p,i) =>
+    `<div class="tag"><span>${esc(p)}</span><span class="tag-x" onclick="removePhrase(${i})">✕</span></div>`
+  ).join('');
+}
+function addPhrase() {
+  const inp = document.getElementById('blocked-input');
+  const v   = inp.value.trim();
+  if (!v || blockedPhrases.includes(v)) { inp.value=''; return; }
+  blockedPhrases.push(v); renderTags(); inp.value='';
+}
+function removePhrase(i) { blockedPhrases.splice(i,1); renderTags(); }
+async function saveBlocked() {
+  localStorage.setItem('blockedPhrases', JSON.stringify(blockedPhrases));
+  await api('/api/blocked', { phrases: blockedPhrases });
+  showToast('Filters saved!');
+}
+document.getElementById('blocked-input').addEventListener('keydown', e => { if(e.key==='Enter') addPhrase(); });
+
+// ── Name aliases ──────────────────────────────────────────────────────────────
+function renderAliases() {
+  const list = document.getElementById('alias-list');
+  const entries = Object.entries(nameAliases);
+  if (!entries.length) { list.innerHTML = '<div style="font-size:.7rem;color:var(--muted);padding:4px">No aliases set.</div>'; return; }
+  list.innerHTML = entries.map(([from,to]) =>
+    `<div class="alias-row">
+       <span class="alias-from">${esc(from)}</span>
+       <span class="alias-arrow">→</span>
+       <span class="alias-to">${esc(to)}</span>
+       <span class="alias-del" onclick="removeAlias('${esc(from)}')">✕</span>
+     </div>`
+  ).join('');
+}
+function addAlias() {
+  const from = document.getElementById('alias-from').value.trim();
+  const to   = document.getElementById('alias-to').value.trim();
+  if (!from || !to) { showToast('Both fields required', true); return; }
+  nameAliases[from] = to;
+  renderAliases();
+  document.getElementById('alias-from').value = '';
+  document.getElementById('alias-to').value   = '';
+}
+function removeAlias(key) { delete nameAliases[key]; renderAliases(); }
+
+async function saveNameSettings() {
+  const useDisplayName = document.getElementById('displayname-toggle').checked;
+  localStorage.setItem('nameAliases', JSON.stringify(nameAliases));
+  localStorage.setItem('useDisplayName', String(useDisplayName));
+  document.getElementById('name-key-hint').innerHTML =
+    `Currently matching by: <b>${useDisplayName ? 'display name' : 'username'}</b>`;
+  await api('/api/names', { aliases: nameAliases, useDisplayName });
+  showToast('Name settings saved!');
+}
+
+// ── Status polling ────────────────────────────────────────────────────────────
+async function fetchStatus() {
+  try {
+    const d = await api('/api/status');
+
+    const mcB = document.getElementById('mc-badge');
+    const s   = d.status;
+    mcB.textContent = 'MC: ' + s.toUpperCase();
+    mcB.className   = 'badge ' + (s === 'connected' ? 'connected' : s === 'connecting' ? 'connecting' : '');
+
+    const dcB = document.getElementById('dc-badge');
+    const ds  = d.discord?.status || 'offline';
+    dcB.textContent = 'DC: ' + ds.toUpperCase();
+    dcB.className   = 'badge ' + (ds === 'online' ? 'online' : ds === 'connecting' ? 'connecting' : '');
+
+    // Sync autojoin toggle without triggering the change event
+    const aj = document.getElementById('autojoin-toggle');
+    if (aj.checked !== d.autoJoin) aj.checked = d.autoJoin;
+  } catch {}
+}
+
+// ── Log polling ───────────────────────────────────────────────────────────────
+async function fetchLogs() {
+  try {
+    const d = await api('/api/logs');
+    if (d.logs.length === lastLogCount) return;
+    lastLogCount = d.logs.length;
+
+    const area = document.getElementById('log-area');
+    document.getElementById('empty-hint')?.remove();
+    area.innerHTML = d.logs.map(e =>
+      `<div class="log-entry ${e.type||'info'}">
+         <span class="log-time">${fmtTime(e.time)}</span>
+         <span class="log-msg">${esc(e.msg)}</span>
+       </div>`
+    ).join('');
+  } catch {}
+}
+
+// ── MC Bot controls ───────────────────────────────────────────────────────────
+async function connect() {
+  const host = document.getElementById('host').value.trim();
+  const user = document.getElementById('username').value.trim();
+  if (!host || !user) { showToast('Host and username required', true); return; }
+  const d = await api('/api/connect', {
+    host, username: user,
+    port:       document.getElementById('port').value,
+    webhookUrl: document.getElementById('webhookUrl').value.trim(),
+    version:    document.getElementById('version').value
+  });
+  showToast(d.ok ? 'Connecting MC bot…' : (d.error || 'Error'), !d.ok);
+}
+
+async function disconnect() {
+  await api('/api/disconnect', {});
+  showToast('MC bot disconnected');
+}
+
+async function sendChat() {
+  const inp = document.getElementById('chat-input');
+  const msg = inp.value.trim();
+  if (!msg) return;
+  inp.value = '';
+  const d = await api('/api/chat', { message: msg });
+  if (!d.ok) showToast('MC bot not connected', true);
+}
+
+document.getElementById('chat-input').addEventListener('keydown', e => { if(e.key==='Enter') sendChat(); });
+
+async function toggleAutoJoin(enabled) {
+  const d = await api('/api/autojoin', { enabled });
+  showToast(`Auto-join ${d.autoJoin ? 'enabled' : 'disabled'}`);
+}
+
+// ── Discord Bot controls ──────────────────────────────────────────────────────
+async function dcStart() {
+  const token     = document.getElementById('dc-token').value.trim();
+  const channelId = document.getElementById('dc-channel').value.trim();
+  const roleId    = document.getElementById('dc-role').value.trim();
+  if (!token || !channelId) { showToast('Token and Channel ID required', true); return; }
+  const d = await api('/api/discord/start', { token, channelId, roleId });
+  showToast(d.ok ? 'Discord bot starting…' : (d.error || 'Error'), !d.ok);
+}
+
+async function dcStop() {
+  await api('/api/discord/stop', {});
+  showToast('Discord bot stopped');
+}
+
+// ── Init ──────────────────────────────────────────────────────────────────────
+(async () => {
+  try {
+    const d = await api('/api/status');
+    const c = d.config;
+    if (c.host)       document.getElementById('host').value       = c.host;
+    if (c.port)       document.getElementById('port').value       = c.port;
+    if (c.username)   document.getElementById('username').value   = c.username;
+    if (c.webhookUrl) document.getElementById('webhookUrl').value = c.webhookUrl;
+    if (c.version)    document.getElementById('version').value    = c.version;
+
+    if (d.discord?.channelId) document.getElementById('dc-channel').value = d.discord.channelId;
+    if (d.discord?.roleId)    document.getElementById('dc-role').value    = d.discord.roleId;
+
+    document.getElementById('autojoin-toggle').checked    = !!d.autoJoin;
+    document.getElementById('displayname-toggle').checked = !!d.nameSettings?.useDisplayName;
+    document.getElementById('name-key-hint').innerHTML =
+      `Currently matching by: <b>${d.nameSettings?.useDisplayName ? 'display name' : 'username'}</b>`;
+
+    if (d.nameSettings?.aliases) nameAliases = d.nameSettings.aliases;
+  } catch {}
+
+  // Restore from localStorage as fallback
+  const savedAliases = localStorage.getItem('nameAliases');
+  if (savedAliases && !Object.keys(nameAliases).length) nameAliases = JSON.parse(savedAliases);
+
+  const savedDN = localStorage.getItem('useDisplayName');
+  if (savedDN !== null) document.getElementById('displayname-toggle').checked = savedDN === 'true';
+
+  renderTags();
+  renderAliases();
+
+  // Push locally saved settings to server
+  if (blockedPhrases.length) api('/api/blocked', { phrases: blockedPhrases });
+  api('/api/names', {
+    aliases:        nameAliases,
+    useDisplayName: document.getElementById('displayname-toggle').checked
+  });
+
+  setInterval(fetchStatus, 2000);
+  setInterval(fetchLogs,   1500);
+  fetchStatus();
+  fetchLogs();
+})();
+</script>
+</body>
+</html>
