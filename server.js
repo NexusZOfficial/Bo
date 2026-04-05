@@ -18,8 +18,8 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 app.get('/api/status', (req, res) => {
   res.json({
-    status:  botManager.getStatus(),
-    online:  botManager.getStatus() === 'connected',
+    status:   botManager.getStatus(),
+    online:   botManager.getStatus() === 'connected',
     autoJoin: botManager.getAutoJoin(),
     config: {
       host:       botManager.config.host,
@@ -30,19 +30,39 @@ app.get('/api/status', (req, res) => {
     },
     discord: {
       status:    discord.getDiscordStatus(),
-      channelId: discord.dcState.channelId || '1483852603652571237',
-      roleId:    discord.dcState.roleId    || '1489692361247162418',
+      channelId: discord.dcState.channelId || '',
+      roleId:    discord.dcState.roleId    || '',
       hasToken:  !!discord.dcState.token
     },
     nameSettings: {
       useDisplayName: botManager.getUseDisplayName(),
       aliases:        botManager.getNameAliases()
-    }
+    },
+    automations: botManager.getAutomations(),
+    ping:        botManager.getLastPing()
   });
 });
 
 app.get('/api/logs', (req, res) => {
   res.json({ logs: botManager.getLogs() });
+});
+
+// Clear all logs
+app.post('/api/logs/clear', (req, res) => {
+  botManager.clearLogs();
+  res.json({ ok: true });
+});
+
+// Manual server ping (no login required — TCP status handshake)
+app.get('/api/ping', async (req, res) => {
+  const host = req.query.host || botManager.config.host;
+  const port = req.query.port || botManager.config.port;
+  try {
+    const result = await botManager.pingServer(host, port);
+    res.json(result);
+  } catch (e) {
+    res.json({ online: false, error: e.message });
+  }
 });
 
 app.post('/api/connect', (req, res) => {
@@ -88,13 +108,24 @@ app.post('/api/blocked', (req, res) => {
   res.json({ ok: true });
 });
 
-// ── Name aliases & display-name setting ──────────────────────────────────────
-
 app.post('/api/names', (req, res) => {
   const { aliases, useDisplayName } = req.body;
   if (aliases !== undefined)        botManager.setNameAliases(aliases);
   if (useDisplayName !== undefined) botManager.setUseDisplayName(useDisplayName);
   res.json({ ok: true });
+});
+
+// ── Chat Automations ──────────────────────────────────────────────────────────
+
+app.get('/api/automations', (req, res) => {
+  res.json({ automations: botManager.getAutomations() });
+});
+
+app.post('/api/automations', (req, res) => {
+  const { automations } = req.body;
+  if (!Array.isArray(automations)) return res.status(400).json({ error: 'automations must be an array' });
+  botManager.setAutomations(automations);
+  res.json({ ok: true, count: botManager.getAutomations().length });
 });
 
 // ── Discord Bot ───────────────────────────────────────────────────────────────
