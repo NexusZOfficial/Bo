@@ -382,30 +382,12 @@ function parseServerChat(json) {
     console.log('[PARSE] outerExtra length:', outerExtra?.length);
     if (!Array.isArray(outerExtra) || outerExtra.length < 3) { console.log('[PARSE] outerExtra fail'); return null; }
 
-    const hoverContents = outerExtra[0]?.extra?.[0]?.hoverEvent?.contents;
-    console.log('[PARSE] hoverContents:', JSON.stringify(hoverContents));
+    // Dump ALL 4 blocks raw so we can see exact structure
+    console.log('[PARSE] block0:', JSON.stringify(outerExtra[0], null, 2));
+    console.log('[PARSE] block1:', JSON.stringify(outerExtra[1], null, 2));
+    console.log('[PARSE] block2:', JSON.stringify(outerExtra[2], null, 2));
 
-    const username = hoverContents?.extra?.[0]?.extra?.[0]?.extra?.[0]?.text?.trim();
-    console.log('[PARSE] username:', username);
-
-    if (!username) { console.log('[PARSE] username fail'); return null; }
-
-    const nameBlock = outerExtra[1]?.extra?.[0]?.extra?.[0]?.extra?.[0]?.extra?.[0];
-    console.log('[PARSE] nameBlock:', JSON.stringify(nameBlock));
-
-    const rank = nameBlock?.extra?.[0]?.text?.trim() || null;
-    console.log('[PARSE] rank:', rank);
-
-    const chatRaw = collectText(outerExtra[2]).trim();
-    console.log('[PARSE] chatRaw:', JSON.stringify(chatRaw));
-
-    const chatText = chatRaw.replace(/^:\s*/, '');
-    console.log('[PARSE] chatText:', JSON.stringify(chatText));
-
-    if (!chatText) { console.log('[PARSE] chatText empty'); return null; }
-
-    return { rank, username, chatText };
-
+    return null; // stop here until we see the real structure
   } catch(e) {
     console.log('[PARSE] threw:', e.message);
     return null;
