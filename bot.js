@@ -376,48 +376,38 @@ function collectText(node) {
 function parseServerChat(json) {
   try {
     const raw = typeof json === 'string' ? JSON.parse(json) : json;
-    if (!raw) return null;
+    if (!raw) { console.log('[PARSE] raw is null'); return null; }
 
     const outerExtra = raw.extra?.[0]?.extra;
-    if (!Array.isArray(outerExtra) || outerExtra.length < 3) return null;
+    console.log('[PARSE] outerExtra length:', outerExtra?.length);
+    if (!Array.isArray(outerExtra) || outerExtra.length < 3) { console.log('[PARSE] outerExtra fail'); return null; }
 
-    // ── Username ───────────────────────────────────────────────────────────
-    // Block 0 → clickEvent block → hoverEvent.contents.extra[0].extra[0].extra[0].text
-    const hoverContents = outerExtra[0]
-      ?.extra?.[0]
-      ?.hoverEvent?.contents;
+    const hoverContents = outerExtra[0]?.extra?.[0]?.hoverEvent?.contents;
+    console.log('[PARSE] hoverContents:', JSON.stringify(hoverContents));
 
-    const username = hoverContents
-      ?.extra?.[0]
-      ?.extra?.[0]
-      ?.extra?.[0]
-      ?.text
-      ?.trim();
+    const username = hoverContents?.extra?.[0]?.extra?.[0]?.extra?.[0]?.text?.trim();
+    console.log('[PARSE] username:', username);
 
-    if (!username) return null;
+    if (!username) { console.log('[PARSE] username fail'); return null; }
 
-    // ── Rank ───────────────────────────────────────────────────────────────
-    // Block 1 → .extra[0].extra[0].extra[0].extra[0] = { color:"aqua", extra:[{text:"LAW"}, ...] }
-    // extra[0].text = rank label (e.g. "LAW", "VIP") — empty/missing = no rank
-    const nameBlock = outerExtra[1]
-      ?.extra?.[0]
-      ?.extra?.[0]
-      ?.extra?.[0]
-      ?.extra?.[0];
+    const nameBlock = outerExtra[1]?.extra?.[0]?.extra?.[0]?.extra?.[0]?.extra?.[0];
+    console.log('[PARSE] nameBlock:', JSON.stringify(nameBlock));
 
     const rank = nameBlock?.extra?.[0]?.text?.trim() || null;
+    console.log('[PARSE] rank:', rank);
 
-    // ── Chat text ──────────────────────────────────────────────────────────
-    // Block 2 → nested formatting wrappers → color:gray → { text:": message" }
-    // collectText recursively grabs all text, then strip the leading ": "
-    const chatRaw  = collectText(outerExtra[2]).trim();
+    const chatRaw = collectText(outerExtra[2]).trim();
+    console.log('[PARSE] chatRaw:', JSON.stringify(chatRaw));
+
     const chatText = chatRaw.replace(/^:\s*/, '');
+    console.log('[PARSE] chatText:', JSON.stringify(chatText));
 
-    if (!chatText) return null;
+    if (!chatText) { console.log('[PARSE] chatText empty'); return null; }
 
     return { rank, username, chatText };
 
-  } catch {
+  } catch(e) {
+    console.log('[PARSE] threw:', e.message);
     return null;
   }
 }
