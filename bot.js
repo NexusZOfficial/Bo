@@ -58,7 +58,6 @@ function log(msg, type = 'info') {
 
 function clearLogs() {
   logs.length = 0;
-  // Push ONE entry so the UI knows it was intentional
   logs.push({ msg: 'Logs cleared', type: 'info', time: new Date().toISOString() });
 }
 
@@ -195,13 +194,7 @@ function sendSystemMessage(text) {
   });
 }
 
-// ── MC Status Ping (full — returns MOTD, player list, latency) ────────────────
-//
-//  Uses the standard Minecraft Server List Ping protocol:
-//    C→S  Handshake (next_state=1) + Status Request
-//    S→C  Status Response JSON  →  parse MOTD, players, version
-//
-//  No login, no player slot used, no connection throttle.
+// ── MC Status Ping ────────────────────────────────────────────────────────────
 
 function writeVarInt(arr, val) {
   val = val >>> 0;
@@ -267,15 +260,15 @@ function pingServer(host, port) {
       try {
         const hostBuf = Buffer.from(host, 'utf8');
         const hs      = [];
-        hs.push(0x00);                          // packet id: handshake
-        writeVarInt(hs, 0);                     // protocol version (0 = status probe)
-        writeVarInt(hs, hostBuf.length);        // host string length
-        for (const b of hostBuf) hs.push(b);   // host bytes
-        hs.push((port >> 8) & 0xFF, port & 0xFF); // port u16
-        hs.push(0x01);                          // next_state: status
+        hs.push(0x00);
+        writeVarInt(hs, 0);
+        writeVarInt(hs, hostBuf.length);
+        for (const b of hostBuf) hs.push(b);
+        hs.push((port >> 8) & 0xFF, port & 0xFF);
+        hs.push(0x01);
         socket.write(Buffer.concat([
-          encodePacket(Buffer.from(hs)),        // handshake
-          encodePacket(Buffer.from([0x00]))     // status request
+          encodePacket(Buffer.from(hs)),
+          encodePacket(Buffer.from([0x00]))
         ]));
       } catch { finish({ online: false }); }
     });
@@ -285,7 +278,7 @@ function pingServer(host, port) {
       try {
         let off = 0;
         const [pktLen, after1] = readVarInt(rxBuf, off); off = after1;
-        if (rxBuf.length < off + pktLen) return; // incomplete — wait for more
+        if (rxBuf.length < off + pktLen) return;
         const [pktId, after2]  = readVarInt(rxBuf, off);
         if (pktId !== 0x00) return finish({ online: false });
         const [jsonLen, after3] = readVarInt(rxBuf, after2);
@@ -301,14 +294,14 @@ function pingServer(host, port) {
           version:     json.version?.name   || '',
           checkedAt:   new Date().toISOString()
         });
-      } catch { /* buffer incomplete, keep waiting */ }
+      } catch { /* buffer incomplete */ }
     });
 
     socket.connect(port, host);
   });
 }
 
-// ── probeServer — boolean wrapper used by auto-join ───────────────────────────
+// ── probeServer ───────────────────────────────────────────────────────────────
 
 async function probeServer() {
   if (!config.host) return false;
@@ -342,31 +335,44 @@ function scheduleAutoJoin(delayMs = 15000) {
   }, delayMs);
 }
 
-// ── Chat parser ───────────────────────────────────────────────────────────────
-//
-// Recursively collects all text from a MC JSON component tree.
+// ── Text collector ────────────────────────────────────────────────────────────
+
 function collectText(node) {
   if (!node) return '';
   if (typeof node === 'string') return node;
-  let out = node.text || '';
-  if (Array.isArray(node.extra)) out += node.extra.map(collectText).join('');
+
+  let out = '';
+
+  // Always collect this node's own text first (even if empty string)
+  if (node.text) out += node.text;
+
+  // Recurse into every child in the extra array
+  if (Array.isArray(node.extra)) {
+    for (const child of node.extra) {
+      out += collectText(child);
+    }
+  }
+
   return out;
 }
 
-/**
- * Parses the server's chat JSON format.
- *
- * Packet shape (from observed JSON samples):
- *   json.extra[0].extra = [
- *     [0]  rank avatar/click block  — hoverEvent shows rank, username, posted date
- *     [1]  name click block         — suggestCommand /tell username
- *                                     contains:  rank◈username display text
- *     [2]  chat text block          — nested extras → ": <message>"  (gray text)
- *     [3]  filter metadata block    — hover flpm_/flps_ IDs (ignored)
- *   ]
- *
- * Returns { rank, username, chatText } or null if not a chat message.
- */
+// ── Chat parser ───────────────────────────────────────────────────────────────
+//
+// Packet shape confirmed from debug-output.json:
+//
+//   root.extra[0].extra = [
+//     [0]  rank/avatar block  → hoverEvent.contents.extra[0].extra[0].extra[0].text = "Username "
+//     [1]  name click block   → .extra[0].extra[0].extra[0].extra[0] = {
+//                                 color:"aqua",
+//                                 extra:[
+//                                   { text:"LAW" },                ← rank label
+//                                   { extra:[{ text:"◈" }, { extra:[{ text:"Rajnish_op5" }] }] }
+//                                 ]
+//                               }
+//     [2]  chat text block    → deeply nested formatting → gray node → { text:": message" }
+//     [3]  filter block       → ignored
+//   ]
+
 function parseServerChat(json) {
   try {
     const raw = typeof json === 'string' ? JSON.parse(json) : json;
@@ -376,7 +382,7 @@ function parseServerChat(json) {
     if (!Array.isArray(outerExtra) || outerExtra.length < 3) return null;
 
     // ── Username ───────────────────────────────────────────────────────────
-    // Block 0 → hoverEvent.contents.extra[0].extra[0].extra[0].text = "Rajnish_op5 "
+    // Block 0 → clickEvent block → hoverEvent.contents.extra[0].extra[0].extra[0].text
     const hoverContents = outerExtra[0]
       ?.extra?.[0]
       ?.hoverEvent?.contents;
@@ -392,8 +398,7 @@ function parseServerChat(json) {
 
     // ── Rank ───────────────────────────────────────────────────────────────
     // Block 1 → .extra[0].extra[0].extra[0].extra[0] = { color:"aqua", extra:[{text:"LAW"}, ...] }
-    // First child's text = rank label  (e.g. "LAW", "VIP", "ADMIN")
-    // If player has no rank the text will be empty or missing
+    // extra[0].text = rank label (e.g. "LAW", "VIP") — empty/missing = no rank
     const nameBlock = outerExtra[1]
       ?.extra?.[0]
       ?.extra?.[0]
@@ -403,11 +408,10 @@ function parseServerChat(json) {
     const rank = nameBlock?.extra?.[0]?.text?.trim() || null;
 
     // ── Chat text ──────────────────────────────────────────────────────────
-    // Block 2 → deeply nested formatting wrappers → eventually:
-    // { color:"gray", extra:[{ text:": man of culture" }] }
-    // collectText grabs everything, then we strip the leading ": "
+    // Block 2 → nested formatting wrappers → color:gray → { text:": message" }
+    // collectText recursively grabs all text, then strip the leading ": "
     const chatRaw  = collectText(outerExtra[2]).trim();
-    const chatText = chatRaw.startsWith(': ') ? chatRaw.slice(2) : chatRaw;
+    const chatText = chatRaw.replace(/^:\s*/, '');
 
     if (!chatText) return null;
 
@@ -454,31 +458,16 @@ function createBot() {
     const plain = message.toString().trim();
     if (!plain) return;
 
-    // ── Chat parser ────────────────────────────────────────────────────────────
-    //
-    // This server sends ALL messages (including player chat) as position="system".
-    // Chat packets have the structure:
-    //
-    //   json.extra[0].extra = [
-    //     [0] rank+avatar clickBlock   (contains rank label + username inside nested extras)
-    //     [1] name clickBlock          (contains rank◈username display)
-    //     [2] chatText block           (nested extras → gray text node with ": message")
-    //     [3] filter/metadata block    (ignored)
-    //   ]
-    //
-    // We extract:
-    //   rank     — first visible text in extra[0].extra[0] (rank click block)
-    //   username — text node matching the player name in extra[0].extra[1]
-    //   chatText — text from extra[0].extra[2] (strips leading ": ")
-
-    const parsed = parseServerChat(message.json ?? message.unsigned?.json);
+    const json   = message.json ?? message.unsigned?.json ?? null;
+    const parsed = parseServerChat(json);
 
     if (parsed) {
       const { rank, username, chatText } = parsed;
       log(`[CHAT] ${rank ? `[${rank}] ` : ''}${username}: ${chatText}`, 'success');
       sendChatMessage(username, chatText, rank || null);
-      runAutomations(plain);
+      runAutomations(chatText);
     } else {
+      // Skip bare join/leave plain-text lines — handled by playerJoined/playerLeft
       if (plain.endsWith('joined the game') || plain.endsWith('left the game')) return;
       log(`[SYS] ${plain}`);
       sendSystemMessage(plain);
