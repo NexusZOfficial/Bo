@@ -372,42 +372,47 @@ function parseServerChat(json) {
     const raw = typeof json === 'string' ? JSON.parse(json) : json;
     if (!raw) return null;
 
-    // Top-level wrapper: { text:"", extra:[{ text:"", extra:[...4 blocks...] }] }
     const outerExtra = raw.extra?.[0]?.extra;
     if (!Array.isArray(outerExtra) || outerExtra.length < 3) return null;
 
-    // ── Block 0: rank avatar block ─────────────────────────────────────────
-    // The hoverEvent contents contain the player's username as the very first
-    // text leaf inside the gray extra chain.
-    // Structure: outerExtra[0].extra[0].hoverEvent.contents.extra[0].extra[0].extra[0].text
-    // = "balls6767 " (username with trailing space)
-    const rankHover = outerExtra[0]?.extra?.[0]?.hoverEvent?.contents;
-    const usernameRaw = rankHover?.extra?.[0]?.extra?.[0]?.extra?.[0]?.text ?? '';
-    const username = usernameRaw.trim();
+    // ── Username ───────────────────────────────────────────────────────────
+    // Block 0 → hoverEvent.contents.extra[0].extra[0].extra[0].text = "Rajnish_op5 "
+    const hoverContents = outerExtra[0]
+      ?.extra?.[0]
+      ?.hoverEvent?.contents;
+
+    const username = hoverContents
+      ?.extra?.[0]
+      ?.extra?.[0]
+      ?.extra?.[0]
+      ?.text
+      ?.trim();
+
     if (!username) return null;
 
-    // ── Block 1: name display block ────────────────────────────────────────
-    // Contains the full "rank◈username" display string.
-    // The rank is the color-named text node right before the ◈ separator.
-    // Structure: outerExtra[1].extra[0].extra[0].extra[0].extra[0] = { color, extra:[{ text:rank }, { color:"dark_gray", extra:[{text:"◈"}, ...] }] }
-    const nameDisplay = outerExtra[1]?.extra?.[0]?.extra?.[0]?.extra?.[0]?.extra?.[0];
-    // Grab the rank text — the first child's text value (e.g. "balls", "Wemmbling")
-    const rankText = nameDisplay?.extra?.[0]?.text?.trim() ?? '';
+    // ── Rank ───────────────────────────────────────────────────────────────
+    // Block 1 → .extra[0].extra[0].extra[0].extra[0] = { color:"aqua", extra:[{text:"LAW"}, ...] }
+    // First child's text = rank label  (e.g. "LAW", "VIP", "ADMIN")
+    // If player has no rank the text will be empty or missing
+    const nameBlock = outerExtra[1]
+      ?.extra?.[0]
+      ?.extra?.[0]
+      ?.extra?.[0]
+      ?.extra?.[0];
 
-    // ── Block 2: chat text block ───────────────────────────────────────────
-    // Structure: nested italic/underlined/strikethrough/bold/obfuscated/color chain
-    // ending in { color:"gray", extra:[{ text:": message" }] }
-    // We just recursively collect all text and strip the leading ": "
-    const chatRaw = collectText(outerExtra[2]).trim();
-    // The server prepends ": " to the message
+    const rank = nameBlock?.extra?.[0]?.text?.trim() || null;
+
+    // ── Chat text ──────────────────────────────────────────────────────────
+    // Block 2 → deeply nested formatting wrappers → eventually:
+    // { color:"gray", extra:[{ text:": man of culture" }] }
+    // collectText grabs everything, then we strip the leading ": "
+    const chatRaw  = collectText(outerExtra[2]).trim();
     const chatText = chatRaw.startsWith(': ') ? chatRaw.slice(2) : chatRaw;
+
     if (!chatText) return null;
 
-    return {
-      rank:     rankText || null,  // null when player has no rank prefix (default rank)
-      username,
-      chatText
-    };
+    return { rank, username, chatText };
+
   } catch {
     return null;
   }
