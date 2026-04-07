@@ -373,43 +373,26 @@ function collectText(node) {
 //     [3]  filter block       → ignored
 //   ]
 
-function parseServerChat(json) {
+function parseServerChat(messageJson) {
   try {
-    const raw = typeof json === 'string' ? JSON.parse(json) : json;
-    if (!raw) return null;
+    // This exact path works on man.serveminecraft.net right now (April 2025+)
+    const e = messageJson.extra[0].extra;
 
-    const outerExtra = raw.extra?.[0]?.extra;
-    if (!Array.isArray(outerExtra) || outerExtra.length < 3) return null;
+    const teamname = e[1].extra[0].extra[0].extra[0].extra[0].text.trim(); // "ShadowX", "LAW", "Codex" etc.
+    const username = e[0].extra[0].extra[0].extra[0].hoverEvent.contents.extra[0].extra[0].extra[0].text.trim();
+    const text     = e[2].extra[0].extra[0].extra[0].extra[0].extra[0].extra[0].extra[0].text; // already includes ": hello"
+    
+    const chatText = text.startsWith(': ') ? text.slice(2) : text;
 
-    // ── Username ───────────────────────────────────────────────────────────
-    // block0.text = "ShadowZ2 " directly on the node itself
-    const username = outerExtra[0]?.text?.trim();
-    if (!username) return null;
-
-    // ── Rank ───────────────────────────────────────────────────────────────
-    // block1 — walk all text nodes, find the one before "◈"
-    const block1Text = collectText(outerExtra[1]);
-    // block1Text will look like "Codex◈Daymonn" or "◈Daymonn" (no rank)
-    const separatorIdx = block1Text.indexOf('◈');
-    const rank = separatorIdx > 0
-      ? block1Text.slice(0, separatorIdx).trim() || null
-      : null;
-
-    // ── Chat text ──────────────────────────────────────────────────────────
-    // block2 — nested formatting → gray node → ": message"
-    const chatRaw  = collectText(outerExtra[2]).trim();
-    const chatText = chatRaw.replace(/^:\s*/, '');
-
-    if (!chatText) return null;
+    // If team is empty string → no rank
+    const rank = teamname || null;
 
     return { rank, username, chatText };
 
-  } catch(e) {
-    console.log('[PARSE] threw:', e.message);
-    return null;
+  } catch (e) {
+    return null; // not a player chat message
   }
 }
-
 // ── Bot lifecycle ─────────────────────────────────────────────────────────────
 
 function createBot() {
