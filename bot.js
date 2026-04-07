@@ -373,24 +373,53 @@ function collectText(node) {
 //     [3]  filter block       → ignored
 //   ]
 
-function parseServerChat(messageJson) {
+function parseServerChat(json) {
   try {
-    // This exact path works on man.serveminecraft.net right now (April 2025+)
-    const e = messageJson.extra[0].extra;
+    const raw = typeof json === 'string' ? JSON.parse(json) : json;
+    if (!raw) return null;
 
-    const teamname = e[1].extra[0].extra[0].extra[0].extra[0].text.trim(); // "ShadowX", "LAW", "Codex" etc.
-    const username = e[0].extra[0].extra[0].extra[0].hoverEvent.contents.extra[0].extra[0].extra[0].text.trim();
-    const text     = e[2].extra[0].extra[0].extra[0].extra[0].extra[0].extra[0].extra[0].text; // already includes ": hello"
-    
-    const chatText = text.startsWith(': ') ? text.slice(2) : text;
+    const outerExtra = raw.extra?.[0]?.extra;
+    if (!Array.isArray(outerExtra) || outerExtra.length < 3) return null;
 
-    // If team is empty string → no rank
-    const rank = teamname || null;
+    // ── Username ───────────────────────────────────────────────────────────
+    // From your fix snippet: hoverEvent → text inside nested extras
+    // obj.json.extra[0].extra[0].extra[0].extra[0].hoverEvent.contents.extra[0].extra[0].extra[0].text.trim()
+    const usernameNode = outerExtra[0]
+      ?.extra?.[0]
+      ?.extra?.[0]
+      ?.hoverEvent?.contents
+      ?.extra?.[0]
+      ?.extra?.[0]
+      ?.extra?.[0];
+
+    const username = usernameNode?.text?.trim();
+    if (!username) return null;
+
+    // ── Rank / Team name ────────────────────────────────────────────────────
+    // obj.json.extra[0].extra[1].extra[0].extra[0].extra[0].extra[0].text
+    // → walk through chain and take the first visible text token (team name / rank)
+    const nameBlock = outerExtra[1]
+      ?.extra?.[0]
+      ?.extra?.[0]
+      ?.extra?.[0]
+      ?.extra?.[0];
+
+    const rank = nameBlock?.text?.trim() || null;
+
+    // ── Chat text ──────────────────────────────────────────────────────────
+    // obj.json.extra[0].extra[2].extra[0].extra[0].extra[0].extra[0].extra[0].extra[0].extra[0].text.substring(2)
+    // Better: recursively collect all text then strip ": "
+    const chatRaw = collectText(outerExtra[2]).trim();
+    const chatText = chatRaw.replace(/^:\s*/, '');
+
+    if (!chatText) return null;
 
     return { rank, username, chatText };
 
   } catch (e) {
-    return null; // not a player chat message
+    // Keep this log temporarily to see if server JSON format ever changes
+    log(`[PARSE ERROR] ${e.message}`, 'warn');
+    return null;
   }
 }
 // ── Bot lifecycle ─────────────────────────────────────────────────────────────
@@ -426,23 +455,28 @@ function createBot() {
   });
 
   bot.on('message', (message, position) => {
+  // Some servers send all messages as 'system' — we accept system/chat both
+  if (!["system", "chat"].includes(position)) return;
+
   const plain = message.toString().trim();
   if (!plain) return;
 
-  const parsed = parseServerChat(message.json);
+  const json = message.json ?? message.unsigned?.json ?? null;
+  const parsed = parseServerChat(json);
 
   if (parsed) {
     const { rank, username, chatText } = parsed;
     log(`[CHAT] ${rank ? `[${rank}] ` : ''}${username}: ${chatText}`, 'success');
-    sendChatMessage(username, chatText, rank);
-    runAutomations(chatText);
-    return;
-  }
 
-  // Everything else = system message
-  if (!plain.endsWith('joined the game') && !plain.endsWith('left the game')) {
+    sendChatMessage(username, chatText, rank || null);
+    runAutomations(chatText); // run against the message content, not the raw "team◈ign"
+  } else {
+    // Safeguard: skip standard join/leave lines (the relay is usually handled by playerJoined/playerLeft)
+    if (plain.endsWith('joined the game') || plain.endsWith('left the game')) return;
+
     log(`[SYS] ${plain}`);
     sendSystemMessage(plain);
+    runAutomations(plain);
   }
 });
 
