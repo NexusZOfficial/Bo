@@ -426,25 +426,25 @@ function createBot() {
   });
 
   bot.on('message', (message, position) => {
-    const plain = message.toString().trim();
-    if (!plain) return;
+  const plain = message.toString().trim();
+  if (!plain) return;
 
-    const json   = message.json ?? message.unsigned?.json ?? null;
-    const parsed = parseServerChat(json);
+  const parsed = parseServerChat(message.json);
 
-    if (parsed) {
-      const { rank, username, chatText } = parsed;
-      log(`[CHAT] ${rank ? `[${rank}] ` : ''}${username}: ${chatText}`, 'success');
-      sendChatMessage(username, chatText, rank || null);
-      runAutomations(chatText);
-    } else {
-      // Skip bare join/leave plain-text lines — handled by playerJoined/playerLeft
-      if (plain.endsWith('joined the game') || plain.endsWith('left the game')) return;
-      log(`[SYS] ${plain}`);
-      sendSystemMessage(plain);
-      runAutomations(plain);
-    }
-  });
+  if (parsed) {
+    const { rank, username, chatText } = parsed;
+    log(`[CHAT] ${rank ? `[${rank}] ` : ''}${username}: ${chatText}`, 'success');
+    sendChatMessage(username, chatText, rank);
+    runAutomations(chatText);
+    return;
+  }
+
+  // Everything else = system message
+  if (!plain.endsWith('joined the game') && !plain.endsWith('left the game')) {
+    log(`[SYS] ${plain}`);
+    sendSystemMessage(plain);
+  }
+});
 
   let fired = false;
   const onDisconnect = (label, detail, type = 'warn') => {
