@@ -376,18 +376,34 @@ function collectText(node) {
 function parseServerChat(json) {
   try {
     const raw = typeof json === 'string' ? JSON.parse(json) : json;
-    if (!raw) { console.log('[PARSE] raw is null'); return null; }
+    if (!raw) return null;
 
     const outerExtra = raw.extra?.[0]?.extra;
-    console.log('[PARSE] outerExtra length:', outerExtra?.length);
-    if (!Array.isArray(outerExtra) || outerExtra.length < 3) { console.log('[PARSE] outerExtra fail'); return null; }
+    if (!Array.isArray(outerExtra) || outerExtra.length < 3) return null;
 
-    // Dump ALL 4 blocks raw so we can see exact structure
-    console.log('[PARSE] block0:', JSON.stringify(outerExtra[0], null, 2));
-    console.log('[PARSE] block1:', JSON.stringify(outerExtra[1], null, 2));
-    console.log('[PARSE] block2:', JSON.stringify(outerExtra[2], null, 2));
+    // ── Username ───────────────────────────────────────────────────────────
+    // block0.text = "ShadowZ2 " directly on the node itself
+    const username = outerExtra[0]?.text?.trim();
+    if (!username) return null;
 
-    return null; // stop here until we see the real structure
+    // ── Rank ───────────────────────────────────────────────────────────────
+    // block1 — walk all text nodes, find the one before "◈"
+    const block1Text = collectText(outerExtra[1]);
+    // block1Text will look like "Codex◈Daymonn" or "◈Daymonn" (no rank)
+    const separatorIdx = block1Text.indexOf('◈');
+    const rank = separatorIdx > 0
+      ? block1Text.slice(0, separatorIdx).trim() || null
+      : null;
+
+    // ── Chat text ──────────────────────────────────────────────────────────
+    // block2 — nested formatting → gray node → ": message"
+    const chatRaw  = collectText(outerExtra[2]).trim();
+    const chatText = chatRaw.replace(/^:\s*/, '');
+
+    if (!chatText) return null;
+
+    return { rank, username, chatText };
+
   } catch(e) {
     console.log('[PARSE] threw:', e.message);
     return null;
