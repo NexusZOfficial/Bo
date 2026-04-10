@@ -444,7 +444,6 @@ function createBot() {
     return;
   }
 
-  // ── FIX: always clear manualStop when explicitly creating a bot ──
   manualStop = false;
 
   if (bot) {
@@ -453,22 +452,108 @@ function createBot() {
   }
 
   status = 'connecting';
-  log(`Connecting to ${config.host}:${config.port} as ${config.username}…`);
+  log(`Connecting to ${config.host}:${config.port} as ${config.username} (version: ${config.version})…`);
+
+  // ── Pre-flight TCP check ──────────────────────────────────────────────────
+  // Verify the port is reachable before handing off to mineflayer
+  const preCheck = new net.Socket();
+  let preCheckDone = false;
+
+  preCheck.setTimeout(8000);
+
+  preCheck.once('connect', () => {
+    preCheckDone = true;
+    preCheck.destroy();
+    log(`Pre-flight TCP OK — port ${config.port} reachable, handing off to mineflayer`, 'info');
+    _spawnBot();
+  });
+
+  preCheck.once('timeout', () => {
+    if (preCheckDone) return;
+    preCheckDone = true;
+    preCheck.destroy();
+    log(`Pre-flight TCP TIMEOUT — ${config.host}:${config.port} unreachable`, 'error');
+    status = 'disconnected';
+    if (autoJoin && !manualStop) scheduleAutoJoin(15000);
+  });
+
+  preCheck.once('error', err => {
+    if (preCheckDone) return;
+    preCheckDone = true;
+    preCheck.destroy();
+    log(`Pre-flight TCP ERROR — ${err.code || err.message}`, 'error');
+    status = 'disconnected';
+    if (autoJoin && !manualStop) scheduleAutoJoin(15000);
+  });
+
+  preCheck.connect(Number(config.port), config.host);
+}
+
+function _spawnBot() {
+  log(`Spawning mineflayer bot (host=${config.host} port=${config.port} user=${config.username} ver=${config.version} auth=offline)…`);
 
   bot = mineflayer.createBot({
-    host:     config.host,
-    port:     Number(config.port),
-    username: config.username,
-    version:  config.version,
-    auth:     'offline',
-    // Increase connect timeout so slow servers don't prematurely fail
-    connectTimeout: 30000
+    host:           config.host,
+    port:           Number(config.port),
+    username:       config.username,
+    version:        config.version,
+    auth:           'offline',
+    connectTimeout: 30000,
+    // Keep-alive so NAT/firewalls don't silently drop idle connections
+    keepAlive:      true
   });
+
+  // ── Raw packet sniffer (pre-login) ────────────────────────────────────────
+  // Fires for EVERY inbound packet — we only care about early ones
+  let packetCount = 0;
+  const MAX_RAW   = 20; // stop logging after 20 packets to avoid spam
+
+  bot._client.on('packet', (data, meta) => {
+    packetCount++;
+    if (packetCount <= MAX_RAW) {
+      log(`[PKT #${packetCount}] state=${bot._client.state} name=${meta.name} data=${JSON.stringify(data).slice(0, 200)}`, 'info');
+    }
+  });
+
+  // Raw socket events — fires before mineflayer processes anything
+  bot._client.socket.on('connect', () => {
+    log(`[SOCKET] TCP connected to ${config.host}:${config.port}`, 'info');
+  });
+
+  bot._client.socket.on('close', hadError => {
+    log(`[SOCKET] TCP socket closed — hadError=${hadError}`, hadError ? 'error' : 'warn');
+  });
+
+  bot._client.socket.on('error', err => {
+    log(`[SOCKET] TCP socket error — ${err.code || err.message}`, 'error');
+  });
+
+  // State transitions (handshaking → login → play)
+  bot._client.on('state', (newState, oldState) => {
+    log(`[STATE] ${oldState} → ${newState}`, 'info');
+  });
+
+  // Server sent a disconnect packet during LOGIN phase (before spawning)
+  bot._client.on('disconnect', packet => {
+    log(`[LOGIN DISCONNECT] reason=${JSON.stringify(packet?.reason)}`, 'error');
+  });
+
+  // Server sent a kick packet during PLAY phase (after spawning)
+  bot._client.on('kick_disconnect', packet => {
+    log(`[PLAY KICK] reason=${JSON.stringify(packet?.reason)}`, 'error');
+  });
+
+  // ── Mineflayer events ─────────────────────────────────────────────────────
 
   bot.once('login', () => {
     status = 'connected';
     clearAutoJoinTimer();
-    log(`Logged in as ${bot.username}`, 'success');
+    log(`Logged in as ${bot.username} ✓`, 'success');
+    log(`Server version reported by mineflayer: ${bot.version}`, 'info');
+  });
+
+  bot.once('spawn', () => {
+    log(`Bot spawned in world — gamemode=${bot.game?.gameMode} dimension=${bot.game?.dimension}`, 'info');
   });
 
   bot.on('playerJoined', player => {
@@ -505,7 +590,8 @@ function createBot() {
     }
   });
 
-  // ── Single disconnect handler ─────────────────────────────────────────────
+  // ── Disconnect handlers ───────────────────────────────────────────────────
+
   let fired = false;
 
   const onDisconnect = (label, detail, type = 'warn') => {
@@ -513,20 +599,34 @@ function createBot() {
     fired  = true;
     status = 'disconnected';
 
-    log(`${label}: ${detail}`, type);
+    log(`[DISCONNECT] ${label}: ${detail}`, type);
+    log(`[DISCONNECT] bot state at disconnect: packetCount=${packetCount} clientState=${bot?._client?.state ?? 'gone'}`, 'info');
 
-    // Null the bot reference BEFORE scheduling auto-join
     bot = null;
 
     if (autoJoin && !manualStop) {
-      log('Auto-join: disconnected — retrying in 10s…', 'warn');
+      log('Auto-join: will retry in 10s…', 'warn');
       scheduleAutoJoin(10000);
     }
   };
 
-  bot.once('kicked', r   => onDisconnect('Kicked',        typeof r === 'string' ? r : JSON.stringify(r), 'error'));
-  bot.once('error',  err => onDisconnect('Error',         err.message, 'error'));
-  bot.once('end',    ()  => onDisconnect('Disconnected',  'connection closed'));
+  bot.once('kicked', r => {
+    const reason = typeof r === 'string' ? r : JSON.stringify(r);
+    log(`[KICKED RAW] ${reason}`, 'error');
+    onDisconnect('Kicked', reason, 'error');
+  });
+
+  bot.once('error', err => {
+    log(`[ERROR RAW] code=${err.code} msg=${err.message}`, 'error');
+    onDisconnect('Error', err.message, 'error');
+  });
+
+  bot.once('end', reason => {
+    // 'reason' is only passed in newer versions of node-minecraft-protocol
+    const detail = reason ? `reason=${reason}` : 'connection closed (no reason given)';
+    log(`[END RAW] ${detail}`, 'warn');
+    onDisconnect('Disconnected', detail);
+  });
 }
 
 function destroyBot() {
