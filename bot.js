@@ -14,7 +14,8 @@ const config = {
   port:       25565,
   username:   'ShadowZ2',
   webhookUrl: 'https://discord.com/api/webhooks/1483880461754171554/Wb0Vp7OCg-Xk6-DPjLHfiRajZEZqWhXJkcigZMWp6WjtfxxhBD5dS3TBQoDKmW1aX282',
-  version:    '1.19.4'
+  // Set to 'auto' to detect from server ping, or pin a specific version e.g. '1.20.4'
+  version:    'auto'
 };
 
 // ── Runtime state ─────────────────────────────────────────────────────────────
@@ -302,6 +303,7 @@ function pingServer(host, port) {
           maxPlayers:  json.players?.max     ?? 0,
           latency:     Date.now() - t0,
           version:     json.version?.name   || '',
+          protocol:    json.version?.protocol ?? null,
           checkedAt:   new Date().toISOString()
         });
       } catch (e) {
@@ -313,6 +315,60 @@ function pingServer(host, port) {
   });
 }
 
+// ── Protocol → mineflayer version string map ──────────────────────────────────
+// Covers every version mineflayer supports via node-minecraft-protocol
+
+const PROTOCOL_TO_VERSION = {
+  769: '1.21.4',
+  768: '1.21.2',
+  767: '1.21',
+  766: '1.20.6',
+  765: '1.20.4',
+  764: '1.20.2',
+  763: '1.20.1',
+  762: '1.19.4',
+  761: '1.19.3',
+  760: '1.19.2',
+  759: '1.19',
+  758: '1.18.2',
+  757: '1.18.1',
+  756: '1.17.1',
+  755: '1.17',
+  754: '1.16.5',
+  753: '1.16.3',
+  751: '1.16.2',
+  736: '1.16.1',
+  578: '1.15.2',
+  575: '1.15.1',
+  573: '1.15',
+  498: '1.14.4',
+  490: '1.14.3',
+  485: '1.14.2',
+  480: '1.14.1',
+  477: '1.14',
+  404: '1.13.2',
+  401: '1.13.1',
+  393: '1.13',
+  340: '1.12.2',
+  338: '1.12.1',
+  335: '1.12',
+  315: '1.11',
+  110: '1.9.4',
+  47:  '1.8.9'
+};
+
+function protocolToVersion(protocol) {
+  if (!protocol) return null;
+  // Exact match first
+  if (PROTOCOL_TO_VERSION[protocol]) return PROTOCOL_TO_VERSION[protocol];
+  // Find nearest supported version below the protocol number
+  const keys = Object.keys(PROTOCOL_TO_VERSION).map(Number).sort((a, b) => b - a);
+  for (const k of keys) {
+    if (protocol >= k) return PROTOCOL_TO_VERSION[k];
+  }
+  return null;
+}
+
 // ── probeServer ───────────────────────────────────────────────────────────────
 
 async function probeServer() {
@@ -322,7 +378,7 @@ async function probeServer() {
     lastPing = result.online
       ? { ...result, checkedAt: new Date().toISOString() }
       : { ...lastPing, online: false, checkedAt: new Date().toISOString() };
-    log(`Probe result: ${result.online ? 'ONLINE' : 'OFFLINE'} (${config.host}:${config.port})`, result.online ? 'info' : 'warn');
+    log(`Probe result: ${result.online ? 'ONLINE' : 'OFFLINE'} (${config.host}:${config.port})${result.online ? ` ver=${result.version} protocol=${result.protocol}` : ''}`, result.online ? 'info' : 'warn');
     return result.online;
   } catch (e) {
     log(`probeServer error — ${e.message}`, 'error');
@@ -388,6 +444,45 @@ function parseServerChat(json) {
   }
 }
 
+// ── Resolve version to use ────────────────────────────────────────────────────
+
+async function resolveVersion() {
+  // If user pinned a real version string, use it directly
+  if (config.version && config.version !== 'auto') {
+    log(`Using pinned version: ${config.version}`, 'info');
+    return config.version;
+  }
+
+  // Auto-detect from server ping
+  log('Version set to auto — pinging server to detect…', 'info');
+  const ping = await pingServer(config.host, config.port);
+
+  if (!ping.online) {
+    log('Auto-detect ping failed — falling back to 1.20.4', 'warn');
+    return '1.20.4';
+  }
+
+  log(`Server reports: version="${ping.version}" protocol=${ping.protocol}`, 'info');
+
+  // Try exact protocol match first
+  const mapped = protocolToVersion(ping.protocol);
+  if (mapped) {
+    log(`Auto-detected version: ${mapped} (protocol ${ping.protocol})`, 'success');
+    return mapped;
+  }
+
+  // Try to parse version string directly (e.g. "Paper 1.20.4")
+  const match = ping.version.match(/1\.\d+(?:\.\d+)?/);
+  if (match) {
+    log(`Auto-detected version from string: ${match[0]}`, 'success');
+    return match[0];
+  }
+
+  log(`Could not map protocol ${ping.protocol} — falling back to false (mineflayer auto)`, 'warn');
+  // Passing false to mineflayer tells it to negotiate the version automatically
+  return false;
+}
+
 // ── Bot lifecycle ─────────────────────────────────────────────────────────────
 
 function createBot() {
@@ -398,11 +493,11 @@ function createBot() {
   if (bot) { log('createBot called but bot instance already exists — skipping', 'warn'); return; }
 
   status = 'connecting';
-  log(`Connecting to ${config.host}:${config.port} as ${config.username} (version: ${config.version})…`);
+  log(`Connecting to ${config.host}:${config.port} as ${config.username}…`);
 
-  // ── Pre-flight TCP check ──────────────────────────────────────────────────
-  const preCheck     = new net.Socket();
-  let preCheckDone   = false;
+  // Pre-flight TCP check
+  const preCheck   = new net.Socket();
+  let preCheckDone = false;
 
   preCheck.setTimeout(8000);
 
@@ -410,7 +505,11 @@ function createBot() {
     preCheckDone = true;
     preCheck.destroy();
     log(`Pre-flight TCP OK — port ${config.port} reachable`, 'info');
-    _spawnBot();
+    // Resolve version THEN spawn
+    resolveVersion().then(ver => _spawnBot(ver)).catch(e => {
+      log(`resolveVersion error — ${e.message}`, 'error');
+      _spawnBot(false);
+    });
   });
 
   preCheck.once('timeout', () => {
@@ -434,28 +533,29 @@ function createBot() {
   preCheck.connect(Number(config.port), config.host);
 }
 
-function _spawnBot() {
-  log(`Spawning mineflayer bot (host=${config.host} port=${config.port} user=${config.username} ver=${config.version} auth=offline)…`);
+function _spawnBot(resolvedVersion) {
+  log(`Spawning mineflayer bot — host=${config.host} port=${config.port} user=${config.username} resolvedVersion=${resolvedVersion}…`);
 
-  bot = mineflayer.createBot({
+  const botOptions = {
     host:           config.host,
     port:           Number(config.port),
     username:       config.username,
-    version:        config.version,
     auth:           'offline',
     connectTimeout: 30000,
     keepAlive:      true,
-    // Disable chat signing (1.19.1+ servers may kick unsigned clients)
-    chatLengthLimit: 256,
-    // Skip client brand declaration to be more passive
     hideErrors:     false
-  });
+  };
 
-  let packetCount    = 0;
-  const MAX_RAW      = 30; // capture more packets for diagnosis
-  let disconnectFired = false;
+  // Only set version if we have one — omitting it lets mineflayer negotiate
+  if (resolvedVersion) {
+    botOptions.version = resolvedVersion;
+  }
 
-  // ── Low-level client debug (deferred one tick) ────────────────────────────
+  bot = mineflayer.createBot(botOptions);
+
+  let packetCount = 0;
+  const MAX_RAW   = 30;
+
   setImmediate(() => {
     if (!bot || !bot._client) {
       log('[DEBUG] bot._client not available after setImmediate', 'error');
@@ -467,95 +567,59 @@ function _spawnBot() {
 
     if (rawSocket) {
       rawSocket.on('close', hadError => {
-        log(`[SOCKET] TCP socket closed — hadError=${hadError}`, hadError ? 'error' : 'warn');
+        log(`[SOCKET] TCP closed — hadError=${hadError}`, hadError ? 'error' : 'warn');
       });
       rawSocket.on('error', err => {
-        log(`[SOCKET] TCP socket error — ${err.code || err.message}`, 'error');
+        log(`[SOCKET] TCP error — ${err.code || err.message}`, 'error');
       });
     } else {
       log('[DEBUG] No raw socket found on bot._client', 'warn');
     }
 
-    // Every inbound packet — log ALL of them until we hit MAX_RAW
     client.on('packet', (data, meta) => {
       packetCount++;
       if (packetCount <= MAX_RAW) {
-        // Truncate large payloads but keep enough to be useful
         const dataStr = JSON.stringify(data);
         const preview = dataStr.length > 300 ? dataStr.slice(0, 300) + '…' : dataStr;
         log(`[PKT #${packetCount}] state=${client.state} name=${meta.name} data=${preview}`, 'info');
       }
     });
 
-    // Protocol state transitions
     client.on('state', (newState, oldState) => {
       log(`[STATE] ${oldState} → ${newState}`, 'info');
     });
 
-    // ── Login phase disconnect (server rejected us during handshake/login) ──
     client.on('disconnect', packet => {
       let reason = '';
       try {
         const r = packet?.reason;
-        if (typeof r === 'string') {
-          // Try to parse as JSON chat component
-          const parsed = JSON.parse(r);
-          reason = collectText(parsed);
-        } else if (r && typeof r === 'object') {
-          reason = collectText(r);
-        } else {
-          reason = String(r ?? '(no reason)');
-        }
-      } catch {
-        reason = String(packet?.reason ?? '(no reason)');
-      }
-      log(`[LOGIN DISCONNECT] Server rejected login: "${reason}"`, 'error');
+        reason = typeof r === 'string' ? collectText(JSON.parse(r)) : collectText(r);
+      } catch { reason = String(packet?.reason ?? '(no reason)'); }
+      log(`[LOGIN DISCONNECT] "${reason}"`, 'error');
     });
 
-    // ── Play phase kick ──────────────────────────────────────────────────────
     client.on('kick_disconnect', packet => {
       let reason = '';
       try {
         const r = packet?.reason;
-        if (typeof r === 'string') {
-          const parsed = JSON.parse(r);
-          reason = collectText(parsed);
-        } else if (r && typeof r === 'object') {
-          reason = collectText(r);
-        } else {
-          reason = String(r ?? '(no reason)');
-        }
-      } catch {
-        reason = String(packet?.reason ?? '(no reason)');
-      }
-      log(`[PLAY KICK] Server kicked bot: "${reason}"`, 'error');
-    });
-
-    // ── Configuration phase (1.20.2+ only) ──────────────────────────────────
-    // Some servers send config packets after login success but before play.
-    // If mineflayer doesn't know the version it may not handle these.
-    client.on('configuration', packet => {
-      log(`[CONFIG PHASE] packet received: ${JSON.stringify(packet).slice(0, 200)}`, 'warn');
+        reason = typeof r === 'string' ? collectText(JSON.parse(r)) : collectText(r);
+      } catch { reason = String(packet?.reason ?? '(no reason)'); }
+      log(`[PLAY KICK] "${reason}"`, 'error');
     });
   });
-
-  // ── Mineflayer high-level events ──────────────────────────────────────────
 
   bot.once('login', () => {
     status = 'connected';
     clearAutoJoinTimer();
-    log(`✓ Logged in as ${bot.username}`, 'success');
-    log(`Server version (mineflayer): ${bot.version}`, 'info');
-    log(`Game mode: ${bot.game?.gameMode ?? 'unknown'} | Dimension: ${bot.game?.dimension ?? 'unknown'}`, 'info');
+    log(`✓ Logged in as ${bot.username} | server version: ${bot.version}`, 'success');
   });
 
   bot.once('spawn', () => {
-    log(`✓ Bot spawned in world — gameMode=${bot.game?.gameMode} dimension=${bot.game?.dimension}`, 'success');
+    log(`✓ Bot spawned — gameMode=${bot.game?.gameMode} dimension=${bot.game?.dimension}`, 'success');
   });
 
-  bot.on('resourcePack', (url, hash, forced, promptMessage) => {
-    // Some servers kick if you don't accept/decline the resource pack
-    log(`[RESOURCE PACK] url=${url} forced=${forced} — accepting…`, 'info');
+  bot.on('resourcePack', (url, hash, forced) => {
+    log(`[RESOURCE PACK] forced=${forced} — accepting`, 'info');
     bot.acceptResourcePack();
   });
 
@@ -590,23 +654,17 @@ function _spawnBot() {
     }
   });
 
-  // ── Disconnect handlers ───────────────────────────────────────────────────
-
   let fired = false;
 
   const onDisconnect = (label, detail, type = 'warn') => {
     if (fired) return;
     fired  = true;
     status = 'disconnected';
-
     log(`[DISCONNECT] ${label}: ${detail}`, type);
-    log(`[DISCONNECT] Total packets received before death: ${packetCount}`, 'info');
-    log(`[DISCONNECT] Protocol state at death: ${bot?._client?.state ?? 'unknown'}`, 'info');
-
+    log(`[DISCONNECT] packets received: ${packetCount} | state: ${bot?._client?.state ?? 'unknown'}`, 'info');
     bot = null;
-
     if (autoJoin && !manualStop) {
-      log('Auto-join: will retry in 10s…', 'warn');
+      log('Auto-join: retrying in 10s…', 'warn');
       scheduleAutoJoin(10000);
     }
   };
@@ -618,7 +676,7 @@ function _spawnBot() {
   });
 
   bot.once('error', err => {
-    log(`[ERROR RAW] code=${err.code} msg=${err.message} stack=${err.stack?.split('\n')[1] ?? ''}`, 'error');
+    log(`[ERROR RAW] code=${err.code} msg=${err.message}`, 'error');
     onDisconnect('Error', err.message, 'error');
   });
 
