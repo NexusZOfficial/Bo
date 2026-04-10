@@ -1,17 +1,6 @@
 'use strict';
 /**
  * bot.js — Mineflayer MC relay core
- *
- * Features:
- *  • Relay MC chat / join / leave / system  →  Discord webhook
- *  • Auto-join: poll server until online, then connect (only when server confirmed up)
- *  • Auto-reconnect on kick/drop
- *  • Discord name aliases
- *  • Blocked system message filter (webhook relay suppression)
- *  • Online player list (from bot session OR from status ping)
- *  • Chat automations: match messages → auto-reply
- *  • Full MC status ping: MOTD, player count, player names — no login required
- *  • Clear logs API
  */
 
 const mineflayer = require('mineflayer');
@@ -41,7 +30,6 @@ let useDisplayName = false;
 let automations    = [];
 const logs         = [];
 
-// Last server ping result — updated on every probe + manual /api/ping
 let lastPing = {
   online: false, motd: '', players: [],
   playerCount: 0, maxPlayers: 0, latency: null,
@@ -250,40 +238,78 @@ function pingServer(host, port) {
     let rxBuf    = Buffer.alloc(0);
     const t0     = Date.now();
 
-    const finish = res => { if (done) return; done = true; socket.destroy(); resolve(res); };
+    const finish = res => {
+      if (done) return;
+      done = true;
+      socket.destroy();
+      resolve(res);
+    };
 
-    socket.setTimeout(8000);
-    socket.once('timeout', () => finish({ online: false }));
-    socket.once('error',   () => finish({ online: false }));
+    socket.setTimeout(10000);
+    socket.once('timeout', () => {
+      log(`Ping timeout for ${host}:${port}`, 'warn');
+      finish({ online: false });
+    });
+    socket.once('error', err => {
+      log(`Ping error for ${host}:${port} — ${err.message}`, 'warn');
+      finish({ online: false });
+    });
 
     socket.once('connect', () => {
       try {
         const hostBuf = Buffer.from(host, 'utf8');
-        const hs      = [];
-        hs.push(0x00);
-        writeVarInt(hs, 0);
-        writeVarInt(hs, hostBuf.length);
-        for (const b of hostBuf) hs.push(b);
-        hs.push((port >> 8) & 0xFF, port & 0xFF);
-        hs.push(0x01);
+
+        // Build handshake packet (ID 0x00)
+        const hsData = [];
+        hsData.push(0x00);                        // packet id
+        writeVarInt(hsData, 0);                   // protocol version (0 = status)
+        writeVarInt(hsData, hostBuf.length);      // host string length
+        for (const b of hostBuf) hsData.push(b); // host bytes
+        hsData.push((port >> 8) & 0xFF);          // port high byte
+        hsData.push(port & 0xFF);                 // port low byte
+        hsData.push(0x01);                        // next state: status
+
+        // Status request packet (ID 0x00, no payload)
+        const srData = [0x00];
+
         socket.write(Buffer.concat([
-          encodePacket(Buffer.from(hs)),
-          encodePacket(Buffer.from([0x00]))
+          encodePacket(Buffer.from(hsData)),
+          encodePacket(Buffer.from(srData))
         ]));
-      } catch { finish({ online: false }); }
+      } catch (e) {
+        log(`Ping build error — ${e.message}`, 'warn');
+        finish({ online: false });
+      }
     });
 
     socket.on('data', chunk => {
       rxBuf = Buffer.concat([rxBuf, chunk]);
       try {
         let off = 0;
-        const [pktLen, after1] = readVarInt(rxBuf, off); off = after1;
+
+        // Need at least 1 byte for length VarInt
+        if (rxBuf.length < 1) return;
+
+        const [pktLen, after1] = readVarInt(rxBuf, off);
+        off = after1;
+
+        // Haven't received full packet yet
         if (rxBuf.length < off + pktLen) return;
-        const [pktId, after2]  = readVarInt(rxBuf, off);
-        if (pktId !== 0x00) return finish({ online: false });
+
+        const [pktId, after2] = readVarInt(rxBuf, off);
+
+        if (pktId !== 0x00) {
+          log(`Ping unexpected packet ID 0x${pktId.toString(16)}`, 'warn');
+          return finish({ online: false });
+        }
+
         const [jsonLen, after3] = readVarInt(rxBuf, after2);
+
         if (rxBuf.length < after3 + jsonLen) return;
-        const json = JSON.parse(rxBuf.slice(after3, after3 + jsonLen).toString('utf8'));
+
+        const jsonStr = rxBuf.slice(after3, after3 + jsonLen).toString('utf8');
+        const json    = JSON.parse(jsonStr);
+
         finish({
           online:      true,
           motd:        extractMotd(json.description),
@@ -294,7 +320,13 @@ function pingServer(host, port) {
           version:     json.version?.name   || '',
           checkedAt:   new Date().toISOString()
         });
-      } catch { /* buffer incomplete */ }
+      } catch (e) {
+        // Buffer likely incomplete — wait for more data unless it's a real parse error
+        if (e.message !== 'VarInt incomplete') {
+          log(`Ping parse error — ${e.message}`, 'warn');
+          finish({ online: false });
+        }
+      }
     });
 
     socket.connect(port, host);
@@ -305,11 +337,17 @@ function pingServer(host, port) {
 
 async function probeServer() {
   if (!config.host) return false;
-  const result = await pingServer(config.host, config.port);
-  lastPing = result.online
-    ? { ...result, checkedAt: new Date().toISOString() }
-    : { ...lastPing, online: false, checkedAt: new Date().toISOString() };
-  return result.online;
+  try {
+    const result = await pingServer(config.host, config.port);
+    lastPing = result.online
+      ? { ...result, checkedAt: new Date().toISOString() }
+      : { ...lastPing, online: false, checkedAt: new Date().toISOString() };
+    log(`Probe result: ${result.online ? 'ONLINE' : 'OFFLINE'} (${config.host}:${config.port})`, result.online ? 'info' : 'warn');
+    return result.online;
+  } catch (e) {
+    log(`probeServer error — ${e.message}`, 'error');
+    return false;
+  }
 }
 
 // ── Auto-join scheduler ───────────────────────────────────────────────────────
@@ -323,7 +361,13 @@ function scheduleAutoJoin(delayMs = 15000) {
   if (!autoJoin || manualStop) return;
   log(`Auto-join: next probe in ${delayMs / 1000}s…`, 'warn');
   autoJoinTimer = setTimeout(async () => {
-    if (!autoJoin || manualStop || bot) return;
+    // Safety checks — bail if state changed while we waited
+    if (!autoJoin || manualStop) return;
+    if (bot) {
+      log('Auto-join: bot already exists — skipping probe', 'info');
+      return;
+    }
+
     const online = await probeServer();
     if (online) {
       log('Auto-join: server online — connecting…', 'success');
@@ -340,38 +384,17 @@ function scheduleAutoJoin(delayMs = 15000) {
 function collectText(node) {
   if (!node) return '';
   if (typeof node === 'string') return node;
-
   let out = '';
-
-  // Always collect this node's own text first (even if empty string)
   if (node.text) out += node.text;
-
-  // Recurse into every child in the extra array
   if (Array.isArray(node.extra)) {
     for (const child of node.extra) {
       out += collectText(child);
     }
   }
-
   return out;
 }
 
 // ── Chat parser ───────────────────────────────────────────────────────────────
-//
-// Packet shape confirmed from debug-output.json:
-//
-//   root.extra[0].extra = [
-//     [0]  rank/avatar block  → hoverEvent.contents.extra[0].extra[0].extra[0].text = "Username "
-//     [1]  name click block   → .extra[0].extra[0].extra[0].extra[0] = {
-//                                 color:"aqua",
-//                                 extra:[
-//                                   { text:"LAW" },                ← rank label
-//                                   { extra:[{ text:"◈" }, { extra:[{ text:"Rajnish_op5" }] }] }
-//                                 ]
-//                               }
-//     [2]  chat text block    → deeply nested formatting → gray node → { text:": message" }
-//     [3]  filter block       → ignored
-//   ]
 
 function parseServerChat(json) {
   try {
@@ -381,9 +404,6 @@ function parseServerChat(json) {
     const outerExtra = raw.extra?.[0]?.extra;
     if (!Array.isArray(outerExtra) || outerExtra.length < 3) return null;
 
-    // ── Username ───────────────────────────────────────────────────────────
-    // From your fix snippet: hoverEvent → text inside nested extras
-    // obj.json.extra[0].extra[0].extra[0].extra[0].hoverEvent.contents.extra[0].extra[0].extra[0].text.trim()
     const usernameNode = outerExtra[0]
       ?.extra?.[0]
       ?.extra?.[0]
@@ -395,9 +415,6 @@ function parseServerChat(json) {
     const username = usernameNode?.text?.trim();
     if (!username) return null;
 
-    // ── Rank / Team name ────────────────────────────────────────────────────
-    // obj.json.extra[0].extra[1].extra[0].extra[0].extra[0].extra[0].text
-    // → walk through chain and take the first visible text token (team name / rank)
     const nameBlock = outerExtra[1]
       ?.extra?.[0]
       ?.extra?.[0]
@@ -406,10 +423,7 @@ function parseServerChat(json) {
 
     const rank = nameBlock?.text?.trim() || null;
 
-    // ── Chat text ──────────────────────────────────────────────────────────
-    // obj.json.extra[0].extra[2].extra[0].extra[0].extra[0].extra[0].extra[0].extra[0].extra[0].text.substring(2)
-    // Better: recursively collect all text then strip ": "
-    const chatRaw = collectText(outerExtra[2]).trim();
+    const chatRaw  = collectText(outerExtra[2]).trim();
     const chatText = chatRaw.replace(/^:\s*/, '');
 
     if (!chatText) return null;
@@ -417,23 +431,38 @@ function parseServerChat(json) {
     return { rank, username, chatText };
 
   } catch (e) {
-    // Keep this log temporarily to see if server JSON format ever changes
     log(`[PARSE ERROR] ${e.message}`, 'warn');
     return null;
   }
 }
+
 // ── Bot lifecycle ─────────────────────────────────────────────────────────────
 
 function createBot() {
-  if (!config.host || !config.username) { log('Missing host or username', 'error'); return; }
-  if (bot) return;
+  if (!config.host || !config.username) {
+    log('Missing host or username', 'error');
+    return;
+  }
+
+  // ── FIX: always clear manualStop when explicitly creating a bot ──
+  manualStop = false;
+
+  if (bot) {
+    log('createBot called but bot instance already exists — skipping', 'warn');
+    return;
+  }
 
   status = 'connecting';
   log(`Connecting to ${config.host}:${config.port} as ${config.username}…`);
 
   bot = mineflayer.createBot({
-    host: config.host, port: Number(config.port),
-    username: config.username, version: config.version, auth: 'offline'
+    host:     config.host,
+    port:     Number(config.port),
+    username: config.username,
+    version:  config.version,
+    auth:     'offline',
+    // Increase connect timeout so slow servers don't prematurely fail
+    connectTimeout: 30000
   });
 
   bot.once('login', () => {
@@ -455,51 +484,58 @@ function createBot() {
   });
 
   bot.on('message', (message, position) => {
-  // Some servers send all messages as 'system' — we accept system/chat both
-  if (!["system", "chat"].includes(position)) return;
+    if (!['system', 'chat'].includes(position)) return;
 
-  const plain = message.toString().trim();
-  if (!plain) return;
+    const plain = message.toString().trim();
+    if (!plain) return;
 
-  const json = message.json ?? message.unsigned?.json ?? null;
-  const parsed = parseServerChat(json);
+    const json   = message.json ?? message.unsigned?.json ?? null;
+    const parsed = parseServerChat(json);
 
-  if (parsed) {
-    const { rank, username, chatText } = parsed;
-    log(`[CHAT] ${rank ? `[${rank}] ` : ''}${username}: ${chatText}`, 'success');
+    if (parsed) {
+      const { rank, username, chatText } = parsed;
+      log(`[CHAT] ${rank ? `[${rank}] ` : ''}${username}: ${chatText}`, 'success');
+      sendChatMessage(username, chatText, rank || null);
+      runAutomations(chatText);
+    } else {
+      if (plain.endsWith('joined the game') || plain.endsWith('left the game')) return;
+      log(`[SYS] ${plain}`);
+      sendSystemMessage(plain);
+      runAutomations(plain);
+    }
+  });
 
-    sendChatMessage(username, chatText, rank || null);
-    runAutomations(chatText); // run against the message content, not the raw "team◈ign"
-  } else {
-    // Safeguard: skip standard join/leave lines (the relay is usually handled by playerJoined/playerLeft)
-    if (plain.endsWith('joined the game') || plain.endsWith('left the game')) return;
-
-    log(`[SYS] ${plain}`);
-    sendSystemMessage(plain);
-    runAutomations(plain);
-  }
-});
-
+  // ── Single disconnect handler ─────────────────────────────────────────────
   let fired = false;
+
   const onDisconnect = (label, detail, type = 'warn') => {
     if (fired) return;
-    fired = true; status = 'disconnected';
+    fired  = true;
+    status = 'disconnected';
+
     log(`${label}: ${detail}`, type);
+
+    // Null the bot reference BEFORE scheduling auto-join
     bot = null;
+
     if (autoJoin && !manualStop) {
       log('Auto-join: disconnected — retrying in 10s…', 'warn');
       scheduleAutoJoin(10000);
     }
   };
-  bot.once('kicked', r   => onDisconnect('Kicked', r, 'error'));
-  bot.once('error',  err => onDisconnect('Error', err.message, 'error'));
-  bot.once('end',    ()  => onDisconnect('Disconnected', 'connection closed'));
+
+  bot.once('kicked', r   => onDisconnect('Kicked',        typeof r === 'string' ? r : JSON.stringify(r), 'error'));
+  bot.once('error',  err => onDisconnect('Error',         err.message, 'error'));
+  bot.once('end',    ()  => onDisconnect('Disconnected',  'connection closed'));
 }
 
 function destroyBot() {
   manualStop = true;
   clearAutoJoinTimer();
-  if (bot) { try { bot.quit('Stopping relay bot'); } catch {} bot = null; }
+  if (bot) {
+    try { bot.quit('Stopping relay bot'); } catch {}
+    bot = null;
+  }
   status = 'disconnected';
   log('Bot stopped');
 }
@@ -508,7 +544,9 @@ function destroyBot() {
 
 function sendChat(message) {
   if (!bot || status !== 'connected') { log('Bot not connected', 'error'); return false; }
-  bot.chat(message); log(`[SENT] ${message}`, 'success'); return true;
+  bot.chat(message);
+  log(`[SENT] ${message}`, 'success');
+  return true;
 }
 
 function sendDiscordChat(discordKey, text) {
@@ -536,7 +574,10 @@ function getLastPing() { return lastPing; }
 
 function setAutoJoin(enabled) {
   autoJoin = !!enabled;
-  if (autoJoin && status === 'disconnected' && !bot) { manualStop = false; scheduleAutoJoin(0); }
+  if (autoJoin && status === 'disconnected' && !bot) {
+    manualStop = false;
+    scheduleAutoJoin(0);
+  }
   if (!autoJoin) clearAutoJoinTimer();
   log(`Auto-join ${autoJoin ? 'enabled' : 'disabled'}`);
 }
