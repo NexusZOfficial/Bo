@@ -1,6 +1,17 @@
 'use strict';
 /**
  * bot.js — Mineflayer MC relay core
+ *
+ * Features:
+ *  • Relay MC chat / join / leave / system  →  Discord webhook
+ *  • Auto-join: poll server until online, then connect (only when server confirmed up)
+ *  • Auto-reconnect on kick/drop
+ *  • Discord name aliases
+ *  • Blocked system message filter (webhook relay suppression)
+ *  • Online player list (from bot session OR from status ping)
+ *  • Chat automations: match messages → auto-reply
+ *  • Full MC status ping: MOTD, player count, player names — no login required
+ *  • Clear logs API
  */
 
 const mineflayer = require('mineflayer');
@@ -73,7 +84,7 @@ async function flushQueue() {
     item.attempts = (item.attempts || 0) + 1;
     if (s === 429) {
       const wait = ((err.response.data?.retry_after) || 2) * 1000;
-      log(`Webhook rate-limited — retrying in ${Math.round(wait/1000)}s`, 'warn');
+      log(`Webhook rate-limited — retrying in ${Math.round(wait / 1000)}s`, 'warn');
       webhookBusy = false; scheduleFlush(wait); return;
     }
     if (s >= 400 && s < 500) {
@@ -87,7 +98,7 @@ async function flushQueue() {
       if (webhookQueue.length) scheduleFlush(WEBHOOK_INTERVAL_MS); return;
     }
     const backoff = Math.min(BASE_BACKOFF_MS * 2 ** (item.attempts - 1), 60000);
-    log(`Webhook error ${s||'network'} (attempt ${item.attempts}/${MAX_RETRIES}) — retry in ${Math.round(backoff/1000)}s`, 'warn');
+    log(`Webhook error ${s || 'network'} (attempt ${item.attempts}/${MAX_RETRIES}) — retry in ${Math.round(backoff / 1000)}s`, 'warn');
     webhookBusy = false; scheduleFlush(backoff);
   }
 }
@@ -112,19 +123,19 @@ function isFakePlayer(name) {
 function teamColor(team) {
   if (!team) return 0x95a5a6;
   const t = team.toLowerCase();
-  if (t.includes('red'))                        return 0xe74c3c;
-  if (t.includes('blue'))                       return 0x3498db;
-  if (t.includes('green'))                      return 0x2ecc71;
-  if (t.includes('yellow'))                     return 0xf1c40f;
-  if (t.includes('gold'))                       return 0xf39c12;
-  if (t.includes('purple'))                     return 0x9b59b6;
-  if (t.includes('aqua'))                       return 0x1abc9c;
-  if (t.includes('white'))                      return 0xecf0f1;
-  if (t.includes('gray')||t.includes('grey'))   return 0x95a5a6;
-  if (t.includes('black'))                      return 0x2c3e50;
-  if (t.includes('admin')||t.includes('owner')) return 0xe74c3c;
-  if (t.includes('mod'))                        return 0x3498db;
-  if (t.includes('vip'))                        return 0xf1c40f;
+  if (t.includes('red'))                         return 0xe74c3c;
+  if (t.includes('blue'))                        return 0x3498db;
+  if (t.includes('green'))                       return 0x2ecc71;
+  if (t.includes('yellow'))                      return 0xf1c40f;
+  if (t.includes('gold'))                        return 0xf39c12;
+  if (t.includes('purple'))                      return 0x9b59b6;
+  if (t.includes('aqua'))                        return 0x1abc9c;
+  if (t.includes('white'))                       return 0xecf0f1;
+  if (t.includes('gray') || t.includes('grey'))  return 0x95a5a6;
+  if (t.includes('black'))                       return 0x2c3e50;
+  if (t.includes('admin') || t.includes('owner'))return 0xe74c3c;
+  if (t.includes('mod'))                         return 0x3498db;
+  if (t.includes('vip'))                         return 0xf1c40f;
   let hash = 0;
   for (const c of team) hash = c.charCodeAt(0) + ((hash << 5) - hash);
   return Math.abs(hash) % 0xFFFFFF;
@@ -137,9 +148,9 @@ function runAutomations(text) {
   for (const rule of automations) {
     if (!rule.trigger || !rule.response) continue;
     const h = text.toLowerCase(), n = rule.trigger.toLowerCase();
-    const match = rule.matchType === 'exact'       ? h === n
-                : rule.matchType === 'startswith'  ? h.startsWith(n)
-                :                                    h.includes(n);
+    const match = rule.matchType === 'exact'      ? h === n
+                : rule.matchType === 'startswith' ? h.startsWith(n)
+                :                                   h.includes(n);
     if (match) {
       log(`[AUTO] Trigger: "${rule.trigger}" → "${rule.response}"`, 'info');
       setTimeout(() => {
@@ -161,7 +172,12 @@ function sendChatMessage(mcUsername, chatText, team) {
   queueWebhook({
     username:   label,
     avatar_url: `https://mc-heads.net/avatar/${encodeURIComponent(mcUsername)}/64`,
-    embeds: [{ description: `**${label}**: ${chatText}`, color: teamColor(hasTeam ? team : null), footer: { text: config.host }, timestamp: new Date().toISOString() }]
+    embeds: [{
+      description: `**${label}**: ${chatText}`,
+      color:       teamColor(hasTeam ? team : null),
+      footer:      { text: config.host },
+      timestamp:   new Date().toISOString()
+    }]
   });
 }
 
@@ -169,7 +185,12 @@ function sendJoinLeave(mcUsername, joined) {
   queueWebhook({
     username:   mcUsername,
     avatar_url: `https://mc-heads.net/avatar/${encodeURIComponent(mcUsername)}/64`,
-    embeds: [{ description: `${joined?'📥':'📤'} **${mcUsername}** ${joined?'joined':'left'} the game`, color: joined?0x2ecc71:0xe74c3c, footer: { text: config.host }, timestamp: new Date().toISOString() }]
+    embeds: [{
+      description: `${joined ? '📥' : '📤'} **${mcUsername}** ${joined ? 'joined' : 'left'} the game`,
+      color:       joined ? 0x2ecc71 : 0xe74c3c,
+      footer:      { text: config.host },
+      timestamp:   new Date().toISOString()
+    }]
   });
 }
 
@@ -178,7 +199,12 @@ function sendSystemMessage(text) {
   queueWebhook({
     username:   config.host || 'Server',
     avatar_url: 'https://mc-heads.net/avatar/MHF_Herobrine/64',
-    embeds: [{ description: `📢 ${text}`, color: 0x778ca3, footer: { text: config.host }, timestamp: new Date().toISOString() }]
+    embeds: [{
+      description: `📢 ${text}`,
+      color:       0x778ca3,
+      footer:      { text: config.host },
+      timestamp:   new Date().toISOString()
+    }]
   });
 }
 
@@ -258,18 +284,15 @@ function pingServer(host, port) {
     socket.once('connect', () => {
       try {
         const hostBuf = Buffer.from(host, 'utf8');
+        const hsData  = [];
+        hsData.push(0x00);
+        writeVarInt(hsData, 0);
+        writeVarInt(hsData, hostBuf.length);
+        for (const b of hostBuf) hsData.push(b);
+        hsData.push((port >> 8) & 0xFF);
+        hsData.push(port & 0xFF);
+        hsData.push(0x01);
 
-        // Build handshake packet (ID 0x00)
-        const hsData = [];
-        hsData.push(0x00);                        // packet id
-        writeVarInt(hsData, 0);                   // protocol version (0 = status)
-        writeVarInt(hsData, hostBuf.length);      // host string length
-        for (const b of hostBuf) hsData.push(b); // host bytes
-        hsData.push((port >> 8) & 0xFF);          // port high byte
-        hsData.push(port & 0xFF);                 // port low byte
-        hsData.push(0x01);                        // next state: status
-
-        // Status request packet (ID 0x00, no payload)
         const srData = [0x00];
 
         socket.write(Buffer.concat([
@@ -286,30 +309,18 @@ function pingServer(host, port) {
       rxBuf = Buffer.concat([rxBuf, chunk]);
       try {
         let off = 0;
-
-        // Need at least 1 byte for length VarInt
         if (rxBuf.length < 1) return;
-
-        const [pktLen, after1] = readVarInt(rxBuf, off);
-        off = after1;
-
-        // Haven't received full packet yet
+        const [pktLen, after1] = readVarInt(rxBuf, off); off = after1;
         if (rxBuf.length < off + pktLen) return;
-
-        const [pktId, after2] = readVarInt(rxBuf, off);
-
+        const [pktId, after2]   = readVarInt(rxBuf, off);
         if (pktId !== 0x00) {
           log(`Ping unexpected packet ID 0x${pktId.toString(16)}`, 'warn');
           return finish({ online: false });
         }
-
         const [jsonLen, after3] = readVarInt(rxBuf, after2);
-
         if (rxBuf.length < after3 + jsonLen) return;
-
         const jsonStr = rxBuf.slice(after3, after3 + jsonLen).toString('utf8');
         const json    = JSON.parse(jsonStr);
-
         finish({
           online:      true,
           motd:        extractMotd(json.description),
@@ -321,7 +332,6 @@ function pingServer(host, port) {
           checkedAt:   new Date().toISOString()
         });
       } catch (e) {
-        // Buffer likely incomplete — wait for more data unless it's a real parse error
         if (e.message !== 'VarInt incomplete') {
           log(`Ping parse error — ${e.message}`, 'warn');
           finish({ online: false });
@@ -361,13 +371,11 @@ function scheduleAutoJoin(delayMs = 15000) {
   if (!autoJoin || manualStop) return;
   log(`Auto-join: next probe in ${delayMs / 1000}s…`, 'warn');
   autoJoinTimer = setTimeout(async () => {
-    // Safety checks — bail if state changed while we waited
     if (!autoJoin || manualStop) return;
     if (bot) {
       log('Auto-join: bot already exists — skipping probe', 'info');
       return;
     }
-
     const online = await probeServer();
     if (online) {
       log('Auto-join: server online — connecting…', 'success');
@@ -387,9 +395,7 @@ function collectText(node) {
   let out = '';
   if (node.text) out += node.text;
   if (Array.isArray(node.extra)) {
-    for (const child of node.extra) {
-      out += collectText(child);
-    }
+    for (const child of node.extra) out += collectText(child);
   }
   return out;
 }
@@ -444,6 +450,7 @@ function createBot() {
     return;
   }
 
+  // Always clear manualStop when explicitly creating a bot
   manualStop = false;
 
   if (bot) {
@@ -455,9 +462,8 @@ function createBot() {
   log(`Connecting to ${config.host}:${config.port} as ${config.username} (version: ${config.version})…`);
 
   // ── Pre-flight TCP check ──────────────────────────────────────────────────
-  // Verify the port is reachable before handing off to mineflayer
-  const preCheck = new net.Socket();
-  let preCheckDone = false;
+  const preCheck       = new net.Socket();
+  let   preCheckDone   = false;
 
   preCheck.setTimeout(8000);
 
@@ -499,51 +505,64 @@ function _spawnBot() {
     version:        config.version,
     auth:           'offline',
     connectTimeout: 30000,
-    // Keep-alive so NAT/firewalls don't silently drop idle connections
     keepAlive:      true
   });
 
-  // ── Raw packet sniffer (pre-login) ────────────────────────────────────────
-  // Fires for EVERY inbound packet — we only care about early ones
+  // ── Raw packet sniffer + socket debug ────────────────────────────────────
+  // _client is not always ready synchronously — defer one tick
   let packetCount = 0;
-  const MAX_RAW   = 20; // stop logging after 20 packets to avoid spam
+  const MAX_RAW   = 20;
 
-  bot._client.on('packet', (data, meta) => {
-    packetCount++;
-    if (packetCount <= MAX_RAW) {
-      log(`[PKT #${packetCount}] state=${bot._client.state} name=${meta.name} data=${JSON.stringify(data).slice(0, 200)}`, 'info');
+  setImmediate(() => {
+    if (!bot || !bot._client) {
+      log('[DEBUG] bot._client not available after setImmediate', 'error');
+      return;
     }
+
+    const client = bot._client;
+
+    // node-minecraft-protocol puts the socket on .socket or .stream depending on version
+    const rawSocket = client.socket ?? client.stream ?? null;
+
+    if (rawSocket) {
+      rawSocket.on('connect', () => {
+        log(`[SOCKET] TCP connected to ${config.host}:${config.port}`, 'info');
+      });
+      rawSocket.on('close', hadError => {
+        log(`[SOCKET] TCP socket closed — hadError=${hadError}`, hadError ? 'error' : 'warn');
+      });
+      rawSocket.on('error', err => {
+        log(`[SOCKET] TCP socket error — ${err.code || err.message}`, 'error');
+      });
+    } else {
+      log('[DEBUG] No raw socket found on bot._client (.socket and .stream both undefined)', 'warn');
+    }
+
+    // Every inbound packet
+    client.on('packet', (data, meta) => {
+      packetCount++;
+      if (packetCount <= MAX_RAW) {
+        log(`[PKT #${packetCount}] state=${client.state} name=${meta.name} data=${JSON.stringify(data).slice(0, 200)}`, 'info');
+      }
+    });
+
+    // Protocol state transitions (handshaking → login → play)
+    client.on('state', (newState, oldState) => {
+      log(`[STATE] ${oldState} → ${newState}`, 'info');
+    });
+
+    // Server sent disconnect during LOGIN phase
+    client.on('disconnect', packet => {
+      log(`[LOGIN DISCONNECT] reason=${JSON.stringify(packet?.reason)}`, 'error');
+    });
+
+    // Server sent kick during PLAY phase
+    client.on('kick_disconnect', packet => {
+      log(`[PLAY KICK] reason=${JSON.stringify(packet?.reason)}`, 'error');
+    });
   });
 
-  // Raw socket events — fires before mineflayer processes anything
-  bot._client.socket.on('connect', () => {
-    log(`[SOCKET] TCP connected to ${config.host}:${config.port}`, 'info');
-  });
-
-  bot._client.socket.on('close', hadError => {
-    log(`[SOCKET] TCP socket closed — hadError=${hadError}`, hadError ? 'error' : 'warn');
-  });
-
-  bot._client.socket.on('error', err => {
-    log(`[SOCKET] TCP socket error — ${err.code || err.message}`, 'error');
-  });
-
-  // State transitions (handshaking → login → play)
-  bot._client.on('state', (newState, oldState) => {
-    log(`[STATE] ${oldState} → ${newState}`, 'info');
-  });
-
-  // Server sent a disconnect packet during LOGIN phase (before spawning)
-  bot._client.on('disconnect', packet => {
-    log(`[LOGIN DISCONNECT] reason=${JSON.stringify(packet?.reason)}`, 'error');
-  });
-
-  // Server sent a kick packet during PLAY phase (after spawning)
-  bot._client.on('kick_disconnect', packet => {
-    log(`[PLAY KICK] reason=${JSON.stringify(packet?.reason)}`, 'error');
-  });
-
-  // ── Mineflayer events ─────────────────────────────────────────────────────
+  // ── Mineflayer high-level events ──────────────────────────────────────────
 
   bot.once('login', () => {
     status = 'connected';
@@ -600,8 +619,10 @@ function _spawnBot() {
     status = 'disconnected';
 
     log(`[DISCONNECT] ${label}: ${detail}`, type);
-    log(`[DISCONNECT] bot state at disconnect: packetCount=${packetCount} clientState=${bot?._client?.state ?? 'gone'}`, 'info');
+    log(`[DISCONNECT] packetCount at death: ${packetCount}`, 'info');
+    log(`[DISCONNECT] clientState at death: ${bot?._client?.state ?? 'unknown'}`, 'info');
 
+    // Null bot BEFORE scheduling auto-join so scheduleAutoJoin guard passes
     bot = null;
 
     if (autoJoin && !manualStop) {
@@ -622,7 +643,6 @@ function _spawnBot() {
   });
 
   bot.once('end', reason => {
-    // 'reason' is only passed in newer versions of node-minecraft-protocol
     const detail = reason ? `reason=${reason}` : 'connection closed (no reason given)';
     log(`[END RAW] ${detail}`, 'warn');
     onDisconnect('Disconnected', detail);
@@ -685,7 +705,7 @@ function setAutoJoin(enabled) {
 function setBlockedPhrases(phrases)  { blockedPhrases = Array.isArray(phrases) ? phrases : []; }
 function setNameAliases(aliases)     { nameAliases    = (aliases && typeof aliases === 'object') ? aliases : {}; }
 function setUseDisplayName(val)      { useDisplayName = !!val; log(`Name key: ${useDisplayName ? 'display name' : 'username'}`); }
-function setAutomations(rules)       {
+function setAutomations(rules) {
   automations = Array.isArray(rules) ? rules.filter(r => r.trigger && r.response) : [];
   log(`Automations updated: ${automations.length} rule(s)`);
 }
