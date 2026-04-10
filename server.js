@@ -1,7 +1,4 @@
 'use strict';
-/**
- * server.js — Express HTTP API + static dashboard
- */
 
 const express    = require('express');
 const path       = require('path');
@@ -47,13 +44,11 @@ app.get('/api/logs', (req, res) => {
   res.json({ logs: botManager.getLogs() });
 });
 
-// Clear all logs
 app.post('/api/logs/clear', (req, res) => {
   botManager.clearLogs();
   res.json({ ok: true });
 });
 
-// Manual server ping (no login required — TCP status handshake)
 app.get('/api/ping', async (req, res) => {
   const host = req.query.host || botManager.config.host;
   const port = req.query.port || botManager.config.port;
@@ -73,7 +68,7 @@ app.post('/api/connect', (req, res) => {
   botManager.config.port       = Number(port) || 25565;
   botManager.config.username   = username.trim();
   botManager.config.webhookUrl = webhookUrl || '';
-  botManager.config.version    = version || '1.20.1';
+  botManager.config.version    = version || '1.21.11'; // ← fixed
 
   if (botManager.getStatus() !== 'disconnected') {
     botManager.destroyBot();
