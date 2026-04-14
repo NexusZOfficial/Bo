@@ -14,7 +14,6 @@ const config = {
   port:       25565,
   username:   'ShadowZ2',
   webhookUrl: 'https://discord.com/api/webhooks/1483880461754171554/Wb0Vp7OCg-Xk6-DPjLHfiRajZEZqWhXJkcigZMWp6WjtfxxhBD5dS3TBQoDKmW1aX282',
-  // Set to 'auto' to detect from server ping, or pin a specific version e.g. '1.20.4'
   version:    'auto'
 };
 
@@ -51,53 +50,116 @@ function clearLogs() {
 }
 
 // ── Webhook queue ─────────────────────────────────────────────────────────────
+//
+// Design goals:
+//   • Exactly ONE flush loop running at all times (flushLoop flag)
+//   • Messages sent one-by-one with MIN_GAP_MS spacing between them
+//   • On 429: pause the whole loop for retry_after + small buffer
+//   • On permanent 4xx: drop the message, move on
+//   • On network/5xx: exponential backoff per-item, drop after MAX_RETRIES
+//   • Queue capped at MAX_QUEUE to prevent unbounded memory growth
 
-const WEBHOOK_INTERVAL_MS = 1000;
-const MAX_RETRIES         = 7;
-const BASE_BACKOFF_MS     = 2000;
-const webhookQueue        = [];
-let   webhookBusy         = false;
+const MIN_GAP_MS   = 1500;   // minimum ms between successful sends
+const MAX_RETRIES  = 5;
+const BASE_BACKOFF = 2000;   // ms, doubles each retry
+const MAX_QUEUE    = 100;
 
-function scheduleFlush(delayMs = 0) { setTimeout(flushQueue, delayMs); }
+const webhookQueue = [];
+let   flushRunning = false;   // single-loop guard
+let   flushTimer   = null;    // handle for the scheduled next tick
 
-async function flushQueue() {
-  if (webhookBusy || !webhookQueue.length || !config.webhookUrl) return;
-  webhookBusy   = true;
-  const item    = webhookQueue[0];
-  try {
-    await axios.post(config.webhookUrl, item.payload, { timeout: 10000 });
-    webhookQueue.shift();
-    webhookBusy = false;
-    if (webhookQueue.length) scheduleFlush(WEBHOOK_INTERVAL_MS);
-  } catch (err) {
-    const s = err.response?.status;
-    item.attempts = (item.attempts || 0) + 1;
-    if (s === 429) {
-      const wait = ((err.response.data?.retry_after) || 2) * 1000;
-      log(`Webhook rate-limited — retrying in ${Math.round(wait / 1000)}s`, 'warn');
-      webhookBusy = false; scheduleFlush(wait); return;
-    }
-    if (s >= 400 && s < 500) {
-      log(`Webhook permanent error ${s} — dropping`, 'error');
-      webhookQueue.shift(); webhookBusy = false;
-      if (webhookQueue.length) scheduleFlush(WEBHOOK_INTERVAL_MS); return;
-    }
-    if (item.attempts >= MAX_RETRIES) {
-      log(`Webhook failed after ${MAX_RETRIES} attempts — dropping`, 'error');
-      webhookQueue.shift(); webhookBusy = false;
-      if (webhookQueue.length) scheduleFlush(WEBHOOK_INTERVAL_MS); return;
-    }
-    const backoff = Math.min(BASE_BACKOFF_MS * 2 ** (item.attempts - 1), 60000);
-    log(`Webhook error ${s || 'network'} (attempt ${item.attempts}/${MAX_RETRIES}) — retry in ${Math.round(backoff / 1000)}s`, 'warn');
-    webhookBusy = false; scheduleFlush(backoff);
+function _cancelFlushTimer() {
+  if (flushTimer !== null) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
   }
 }
 
+function _scheduleFlush(delayMs = 0) {
+  _cancelFlushTimer();
+  flushTimer = setTimeout(_flushTick, delayMs);
+}
+
+async function _flushTick() {
+  flushTimer    = null;
+  flushRunning  = true;
+
+  if (!config.webhookUrl || webhookQueue.length === 0) {
+    flushRunning = false;
+    return;
+  }
+
+  const item = webhookQueue[0];
+
+  try {
+    await axios.post(config.webhookUrl, item.payload, { timeout: 10000 });
+
+    // ── Success ──────────────────────────────────────────────────
+    webhookQueue.shift();
+    flushRunning = false;
+
+    if (webhookQueue.length > 0) {
+      _scheduleFlush(MIN_GAP_MS);
+    }
+
+  } catch (err) {
+    const status = err.response?.status;
+
+    // ── 429 Rate limited ─────────────────────────────────────────
+    if (status === 429) {
+      const retryAfterSec = err.response?.data?.retry_after ?? 2;
+      const waitMs        = Math.ceil(retryAfterSec * 1000) + 500; // +500ms buffer
+      log(`Webhook rate-limited — pausing queue for ${(waitMs / 1000).toFixed(1)}s (${webhookQueue.length} item(s) pending)`, 'warn');
+      flushRunning = false;
+      _scheduleFlush(waitMs);
+      return;
+    }
+
+    // ── Permanent 4xx (bad webhook, deleted, etc.) ────────────────
+    if (status >= 400 && status < 500) {
+      log(`Webhook permanent error ${status} — dropping message`, 'error');
+      webhookQueue.shift();
+      flushRunning = false;
+      if (webhookQueue.length > 0) _scheduleFlush(MIN_GAP_MS);
+      return;
+    }
+
+    // ── Network / 5xx — retry with backoff ───────────────────────
+    item.attempts = (item.attempts || 0) + 1;
+
+    if (item.attempts >= MAX_RETRIES) {
+      log(`Webhook failed after ${MAX_RETRIES} attempts — dropping message`, 'error');
+      webhookQueue.shift();
+      flushRunning = false;
+      if (webhookQueue.length > 0) _scheduleFlush(MIN_GAP_MS);
+      return;
+    }
+
+    const backoffMs = Math.min(BASE_BACKOFF * 2 ** (item.attempts - 1), 30000);
+    log(`Webhook error ${status || 'network'} (attempt ${item.attempts}/${MAX_RETRIES}) — retrying in ${(backoffMs / 1000).toFixed(1)}s`, 'warn');
+    flushRunning = false;
+    _scheduleFlush(backoffMs);
+  }
+}
+
+/**
+ * Add a payload to the queue. Starts the flush loop if it isn't running.
+ */
 function queueWebhook(payload) {
   if (!config.webhookUrl) return;
-  if (webhookQueue.length >= 200) { log('Webhook queue full — dropping oldest', 'warn'); webhookQueue.shift(); }
+
+  // Drop oldest if queue is full
+  if (webhookQueue.length >= MAX_QUEUE) {
+    log(`Webhook queue full (${MAX_QUEUE}) — dropping oldest message`, 'warn');
+    webhookQueue.shift();
+  }
+
   webhookQueue.push({ payload, attempts: 0 });
-  if (!webhookBusy) scheduleFlush(0);
+
+  // Only kick off the loop if it isn't already scheduled or running
+  if (!flushRunning && flushTimer === null) {
+    _scheduleFlush(0);
+  }
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -316,7 +378,6 @@ function pingServer(host, port) {
 }
 
 // ── Protocol → mineflayer version string map ──────────────────────────────────
-// Covers every version mineflayer supports via node-minecraft-protocol
 
 const PROTOCOL_TO_VERSION = {
   769: '1.21.4',
@@ -359,9 +420,7 @@ const PROTOCOL_TO_VERSION = {
 
 function protocolToVersion(protocol) {
   if (!protocol) return null;
-  // Exact match first
   if (PROTOCOL_TO_VERSION[protocol]) return PROTOCOL_TO_VERSION[protocol];
-  // Find nearest supported version below the protocol number
   const keys = Object.keys(PROTOCOL_TO_VERSION).map(Number).sort((a, b) => b - a);
   for (const k of keys) {
     if (protocol >= k) return PROTOCOL_TO_VERSION[k];
@@ -447,13 +506,11 @@ function parseServerChat(json) {
 // ── Resolve version to use ────────────────────────────────────────────────────
 
 async function resolveVersion() {
-  // If user pinned a real version string, use it directly
   if (config.version && config.version !== 'auto') {
     log(`Using pinned version: ${config.version}`, 'info');
     return config.version;
   }
 
-  // Auto-detect from server ping
   log('Version set to auto — pinging server to detect…', 'info');
   const ping = await pingServer(config.host, config.port);
 
@@ -464,14 +521,12 @@ async function resolveVersion() {
 
   log(`Server reports: version="${ping.version}" protocol=${ping.protocol}`, 'info');
 
-  // Try exact protocol match first
   const mapped = protocolToVersion(ping.protocol);
   if (mapped) {
     log(`Auto-detected version: ${mapped} (protocol ${ping.protocol})`, 'success');
     return mapped;
   }
 
-  // Try to parse version string directly (e.g. "Paper 1.20.4")
   const match = ping.version.match(/1\.\d+(?:\.\d+)?/);
   if (match) {
     log(`Auto-detected version from string: ${match[0]}`, 'success');
@@ -479,7 +534,6 @@ async function resolveVersion() {
   }
 
   log(`Could not map protocol ${ping.protocol} — falling back to false (mineflayer auto)`, 'warn');
-  // Passing false to mineflayer tells it to negotiate the version automatically
   return false;
 }
 
@@ -495,7 +549,6 @@ function createBot() {
   status = 'connecting';
   log(`Connecting to ${config.host}:${config.port} as ${config.username}…`);
 
-  // Pre-flight TCP check
   const preCheck   = new net.Socket();
   let preCheckDone = false;
 
@@ -505,7 +558,6 @@ function createBot() {
     preCheckDone = true;
     preCheck.destroy();
     log(`Pre-flight TCP OK — port ${config.port} reachable`, 'info');
-    // Resolve version THEN spawn
     resolveVersion().then(ver => _spawnBot(ver)).catch(e => {
       log(`resolveVersion error — ${e.message}`, 'error');
       _spawnBot(false);
@@ -546,7 +598,6 @@ function _spawnBot(resolvedVersion) {
     hideErrors:     false
   };
 
-  // Only set version if we have one — omitting it lets mineflayer negotiate
   if (resolvedVersion) {
     botOptions.version = resolvedVersion;
   }
